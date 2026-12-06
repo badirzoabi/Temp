@@ -102,6 +102,18 @@ exception when others then
 end;
 $$;
 
+-- --------------------------------------------------------------- API access
+-- Explicit grants (needed when "Grant API access to new tables automatically" is off).
+-- What each signed-in user may actually see/do is limited by the RLS policies below.
+grant usage on schema public to anon, authenticated;
+grant select, delete on public.chats to authenticated;
+grant select, delete on public.chat_guests to authenticated;
+grant select, insert, delete on public.messages to authenticated;
+grant insert on public.codes to authenticated;
+grant select, delete on public.trash_files to authenticated;
+grant execute on function public.is_owner(uuid), public.is_live(uuid), public.is_member(uuid),
+  public.is_google_user(), public.path_chat(text) to authenticated;
+
 -- --------------------------------------------------------------- row level security
 alter table public.chats           enable row level security;
 alter table public.chat_guests     enable row level security;
