@@ -636,6 +636,7 @@ async function openChat(id) {
   localStorage.setItem("temp:lastChat", id);
   exitSelect();
   closeViewer();
+  closePdf();
   msgEls.clear();
   msgData.clear();
   $("#messages").replaceChildren();
@@ -798,6 +799,7 @@ function renderChatHeader() {
 
 const DL_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const extOf = (name) => (name.includes(".") ? name.split(".").pop() : "file").slice(0, 4).toUpperCase();
+const isPdf = (m) => m.content_type === "application/pdf" || /\.pdf$/i.test(m.file_name || "");
 const isImage = (m) => /^image\/(png|jpe?g|gif|webp|avif|bmp)$/.test(m.content_type || "");
 
 function downloadLink(m, cls = "dl-btn") {
@@ -817,12 +819,14 @@ function renderMessage(m) {
 
   if (m.kind === "file") {
     const type = m.content_type || "";
-    const fileBar = el("div", { className: "file" },
+    const view = isPdf(m) ? el("button", { className: "view-btn", type: "button", textContent: "View" }) : null;
+    const fileBar = el("div", { className: "file" + (view ? " openable" : "") },
       el("span", { className: "ext", textContent: extOf(m.file_name) }),
       el("div", { className: "file-info" },
         el("div", { className: "file-name", textContent: m.file_name, title: m.file_name }),
         el("div", { className: "file-size", textContent: `${extOf(m.file_name)} · ${human(m.file_size || 0)}` })),
-      downloadLink(m));
+      view, downloadLink(m));
+    if (view) fileBar.onclick = (e) => { if (!e.target.closest("a")) openPdf(m); };
     if (isImage(m) || /^video\//.test(type)) {
       bubble.classList.add("media");
       if (isImage(m)) {
@@ -1169,6 +1173,12 @@ $("#viewer").addEventListener("touchend", (e) => {
 
 document.addEventListener("keydown", (e) => {
   if ($("#modal").open) return;
+  if (!$("#pdfViewer").hidden) {
+    if (e.key === "Escape") closePdf();
+    else if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) { e.preventDefault(); zoomPdf(1.25); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "-") { e.preventDefault(); zoomPdf(0.8); }
+    return;
+  }
   if (!$("#viewer").hidden) {
     if (e.key === "Escape") closeViewer();
     else if (e.key === "ArrowLeft") stepViewer(-1);
@@ -1493,6 +1503,7 @@ function renderDetails() {
     li.onclick = (e) => {
       if (e.target.closest("a")) return;
       if (isImage(f)) openViewer(f.id);
+      else if (isPdf(f)) openPdf(f);
       else msgEls.get(f.id)?.scrollIntoView({ behavior: "smooth", block: "center" });
     };
     fl.append(li);
@@ -1558,3 +1569,137 @@ $("#dZipBtn").onclick = async () => {
   btn.disabled = true;
   try { await downloadZip(currentId, files); } catch (e) { fail(e); } finally { btn.disabled = false; }
 };
+
+// ------------------------------------------------------------------ PDF viewer (PDF.js, works on phones too)
+const PDFJS = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build";
+let pdfLib = null;
+let pdf = null;          // {doc, zoom, seq, pages: [{div, canvas, rendered, task}]}
+let pdfSeq = 0;
+
+async function loadPdfLib() {
+  if (!pdfLib) {
+    pdfLib = await import(`${PDFJS}/pdf.min.mjs`);
+    pdfLib.GlobalWorkerOptions.workerSrc = `${PDFJS}/pdf.worker.min.mjs`;
+  }
+  return pdfLib;
+}
+
+async function openPdf(m) {
+  const seq = ++pdfSeq;
+  closePdf(true);
+  $("#pdfViewer").hidden = false;
+  $("#pdfName").textContent = m.file_name;
+  $("#pdfPage").textContent = "Loading…";
+  const dl = $("#pdfDl");
+  dl.removeAttribute("href");
+  urlFor(m.storage_path, m.file_name).then((u) => { if (seq === pdfSeq) dl.href = u; }).catch(() => {});
+  $("#pdfPages").replaceChildren(el("div", { className: "pdf-loading" }, el("div", { className: "spinner" })));
+  try {
+    const [lib, url] = await Promise.all([loadPdfLib(), urlFor(m.storage_path)]);
+    const doc = await lib.getDocument({ url }).promise;
+    if (seq !== pdfSeq) return doc.destroy();
+    const first = await doc.getPage(1);
+    const vp = first.getViewport({ scale: 1 });
+    pdf = { doc, zoom: 1, seq, ratio: vp.height / vp.width, pages: [] };
+    layoutPdf();
+  } catch (e) {
+    if (seq !== pdfSeq) return;
+    console.error(e);
+    $("#pdfPages").replaceChildren(el("div", { className: "pdf-loading" },
+      el("p", { textContent: "This PDF could not be shown here." }),
+      el("a", { className: "btn", href: dl.href || "#", textContent: "Download it instead", rel: "noopener" })));
+    $("#pdfPage").textContent = "";
+  }
+}
+
+function closePdf(keepOpen = false) {
+  if (pdf) {
+    pdf.observer?.disconnect();
+    pdf.doc.destroy();
+    pdf = null;
+  }
+  if (!keepOpen) { pdfSeq++; $("#pdfViewer").hidden = true; $("#pdfPages").replaceChildren(); }
+}
+
+/** Page width in CSS px at the current zoom. */
+const pdfWidth = () => Math.max(200, Math.min($("#pdfPages").clientWidth - 24, 900) * pdf.zoom);
+
+function layoutPdf() {
+  const box = $("#pdfPages");
+  // on zoom/resize keep the same spot in the document; the first layout starts at the top
+  const keep = pdf.laidOut && box.scrollHeight ? (box.scrollTop + box.clientHeight / 2) / box.scrollHeight : 0;
+  pdf.laidOut = true;
+  pdf.observer?.disconnect();
+  box.replaceChildren();
+  const w = pdfWidth();
+  pdf.pages = [];
+  pdf.observer = new IntersectionObserver((entries) => {
+    for (const en of entries) if (en.isIntersecting) renderPdfPage(+en.target.dataset.n);
+  }, { root: box, rootMargin: "600px 0px" });
+  for (let n = 1; n <= pdf.doc.numPages; n++) {
+    const div = el("div", { className: "pdf-page" });
+    div.dataset.n = n;
+    div.style.width = `${w}px`;
+    div.style.height = `${w * (pdf.pages[n - 2]?.ratio || pdf.ratio)}px`;
+    pdf.pages[n] = { div, rendered: false };
+    box.append(div);
+    pdf.observer.observe(div);
+  }
+  $("#pdfZoom").textContent = `${Math.round(pdf.zoom * 100)}%`;
+  box.scrollTop = keep ? keep * box.scrollHeight - box.clientHeight / 2 : 0;
+  updatePdfPage();
+}
+
+async function renderPdfPage(n) {
+  const p = pdf?.pages[n];
+  if (!p || p.rendered) return;
+  p.rendered = true;
+  const seq = pdf.seq, zoom = pdf.zoom;
+  try {
+    const page = await pdf.doc.getPage(n);
+    if (!pdf || pdf.seq !== seq || pdf.zoom !== zoom) return;
+    const w = pdfWidth();
+    const base = page.getViewport({ scale: 1 });
+    const scale = w / base.width;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vp = page.getViewport({ scale: scale * dpr });
+    const canvas = el("canvas", { width: Math.floor(vp.width), height: Math.floor(vp.height) });
+    p.div.style.height = `${w * (base.height / base.width)}px`;
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
+    if (!pdf || pdf.seq !== seq || pdf.zoom !== zoom) return;
+    p.div.replaceChildren(canvas);
+  } catch (e) {
+    console.warn("pdf page", n, e);
+    p.rendered = false;
+  }
+}
+
+function updatePdfPage() {
+  if (!pdf) return;
+  const box = $("#pdfPages");
+  const mid = box.scrollTop + box.clientHeight / 3;
+  let cur = 1;
+  for (let n = 1; n <= pdf.doc.numPages; n++) {
+    if (pdf.pages[n].div.offsetTop <= mid) cur = n; else break;
+  }
+  $("#pdfPage").textContent = `Page ${cur} of ${pdf.doc.numPages}`;
+}
+
+function zoomPdf(f) {
+  if (!pdf) return;
+  const z = Math.min(4, Math.max(0.5, Math.round(pdf.zoom * f * 100) / 100));
+  if (z === pdf.zoom) return;
+  pdf.zoom = z;
+  layoutPdf();
+}
+
+$("#pdfPages").addEventListener("scroll", updatePdfPage, { passive: true });
+$("#pdfClose").onclick = () => closePdf();
+$("#pdfIn").onclick = () => zoomPdf(1.25);
+$("#pdfOut").onclick = () => zoomPdf(0.8);
+let pdfResize;
+window.addEventListener("resize", () => {
+  if (!pdf) return;
+  clearTimeout(pdfResize);
+  pdfResize = setTimeout(layoutPdf, 200);
+});
