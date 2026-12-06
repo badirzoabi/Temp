@@ -38,6 +38,13 @@ let chatsChannel = null;
 let chatsLoaded = false;
 let currentId = null;
 let msgChannel = null;
+let channelGone = Promise.resolve();  // resolves when the previous chat channel is fully closed
+function dropMsgChannel() {
+  if (!msgChannel) return;
+  const old = msgChannel;
+  msgChannel = null;
+  channelGone = sb.removeChannel(old).catch(() => {});
+}
 let openSeq = 0;
 const msgEls = new Map();         // message id -> element (open chat)
 const msgData = new Map();        // message id -> row (open chat)
@@ -48,6 +55,9 @@ let redeeming = false;
 let openWhenReady = null;
 const lastMsg = new Map();        // chat id -> newest message (for the list preview)
 let chatQuery = "";
+const tabKey = crypto.randomUUID();  // this browser tab, for "devices online"
+let online = [];                  // [{label, uid, me}] in the open chat
+const codes = new Map();          // chat id -> {code, expires} made on this device
 
 // ------------------------------------------------------------------ helpers
 function deviceName() {
@@ -87,6 +97,20 @@ function timePill(c, prefix = "", suffix = " left") {
   p.innerHTML = CLOCK;
   p.append(left > 0 ? `${prefix}${leftShort(c)}${suffix}` : "Expired");
   return p;
+}
+
+/** Share of the chat's life still left, 0..1 (for the ring and the bar). */
+function lifeLeft(c) {
+  const left = ms(c.expires_at) - Date.now();
+  const total = Math.min(H24, ms(c.expires_at) - ms(c.created_at)) || H24;
+  return Math.max(0, Math.min(1, left / total));
+}
+
+/** Small round letter avatar for a device / sender label. */
+function letterAvatar(label, key, cls = "dot-av") {
+  const a = el("span", { className: cls, textContent: [...(label || "?")][0].toUpperCase(), title: label || "" });
+  a.style.setProperty("--c", avatarColor(key || label || "?"));
+  return a;
 }
 
 const AVATAR_COLORS = ["#3a3ae0", "#5b5bf0", "#0e9f6e", "#d9480f", "#c2255c", "#1c7ed6", "#7048e8", "#0b7285"];
@@ -330,15 +354,17 @@ $("#joinBtn").onclick = async () => {
 function renderSideFoot() {
   const btn = $("#accountBtn");
   btn.replaceChildren();
+  const foot = $("#sideFoot");
   if (isAnon()) {
     btn.textContent = "G";
-    $("#sideFoot").textContent = `Guest device (${deviceName()}). You only see chats opened with a code.`;
   } else {
     const photo = me.user_metadata?.avatar_url || me.user_metadata?.picture;
     if (photo) btn.append(el("img", { src: photo, alt: "", referrerPolicy: "no-referrer" }));
     else btn.textContent = firstName()[0].toUpperCase();
-    $("#sideFoot").textContent = "";
   }
+  foot.replaceChildren(
+    el("div", { className: "foot-title" }, el("span", { className: "online-dot" }), myLabel()),
+    el("div", { className: "foot-sub", textContent: isAnon() ? "You only see chats you opened with a code." : `Signed in with Google${me.email ? ` · ${me.email}` : ""}` }));
 }
 
 $("#accountBtn").onclick = async () => {
@@ -371,8 +397,7 @@ $("#accountBtn").onclick = async () => {
 function stopSubscriptions() {
   if (chatsChannel) sb.removeChannel(chatsChannel);
   chatsChannel = null;
-  if (msgChannel) sb.removeChannel(msgChannel);
-  msgChannel = null;
+  dropMsgChannel();
   chats = new Map();
   chatsLoaded = false;
   currentId = null;
@@ -468,8 +493,13 @@ function renderChatList() {
     const more = el("button", { className: "ghost icon chat-more", type: "button", title: "Options: code, download, rename…", ariaLabel: "Chat options" });
     more.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg>';
     more.onclick = (e) => { e.stopPropagation(); chatMenu(c.id); };
-    const av = el("div", { className: "chat-avatar", textContent: initials(c.name) });
-    av.style.background = avatarColor(c.id);
+    const soon = ms(c.expires_at) - Date.now() < 3600e3;
+    const R = 25, C = 2 * Math.PI * R;
+    const av = el("div", { className: "chat-avatar" + (soon ? " soon" : "") });
+    av.innerHTML = `<svg viewBox="0 0 56 56" aria-hidden="true"><circle cx="28" cy="28" r="${R}" class="ring-track"/><circle cx="28" cy="28" r="${R}" class="ring" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - lifeLeft(c))}"/></svg>`;
+    const face = el("span", { className: "face", textContent: initials(c.name) });
+    face.style.background = avatarColor(c.id);
+    av.append(face);
     const preview = el("div", { className: "chat-preview", textContent: previewOf(last), dir: "auto" });
     if (!last) preview.classList.add("empty");
     const li = el("li", { className: c.id === currentId ? "active" : "" },
@@ -479,7 +509,8 @@ function renderChatList() {
           el("div", { className: "chat-name", textContent: c.name, dir: "auto" }),
           el("span", { className: "chat-time", textContent: listTime(last ? last.created_at : c.created_at) })),
         preview,
-        el("div", { className: "chat-bottom" }, timePill(c),
+        el("div", { className: "chat-bottom" },
+          el("span", { className: "chat-left" + (soon ? " soon" : ""), textContent: isLive(c) ? `${leftShort(c)} left` : "Expired" }),
           isOwner(c) ? null : el("span", { className: "chat-owner", textContent: `from ${c.owner_name || "someone"}` }),
           auto)),
       more);
@@ -592,7 +623,7 @@ async function cleanupTrash() {
 setInterval(() => {
   if (!me) return;
   renderChatList();
-  if (currentId) renderChatHeader();
+  if (currentId) { renderChatHeader(); renderDetails(); }
   checkAutoDownloads();
 }, 30e3);
 
@@ -600,7 +631,7 @@ setInterval(() => {
 async function openChat(id) {
   if (!chats.has(id)) return;
   const seq = ++openSeq;
-  if (msgChannel) sb.removeChannel(msgChannel);
+  dropMsgChannel();
   currentId = id;
   localStorage.setItem("temp:lastChat", id);
   exitSelect();
@@ -615,13 +646,33 @@ async function openChat(id) {
   renderChatHeader();
   renderChatList();
 
+  online = [];
+  renderDetails();
+  await channelGone;   // the topic is shared by all devices, so the old one must be gone first
+  if (seq !== openSeq) return;
   // subscribe first, then load history (duplicates are ignored by id)
-  msgChannel = sb.channel(`msgs-${id}-${seq}`)
+  const ch = sb.channel(`chat-${id}`, { config: { presence: { key: tabKey } } });
+  msgChannel = ch
     .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `chat_id=eq.${id}` },
       (p) => addMessage(p.new))
     .on("postgres_changes", { event: "DELETE", schema: "public", table: "messages" },
       (p) => removeMessage(p.old?.id))
-    .subscribe();
+    .on("presence", { event: "sync" }, () => {
+      if (seq !== openSeq) return;
+      const seen = new Map();
+      for (const [key, metas] of Object.entries(ch.presenceState())) {
+        const m = metas[0];
+        if (!m?.label) continue;
+        const k = `${m.uid}|${m.label}`;
+        if (!seen.has(k) || key === tabKey) seen.set(k, { label: m.label, uid: m.uid, me: key === tabKey || seen.get(k)?.me });
+      }
+      online = [...seen.values()];
+      renderChatHeader();
+      renderDetails();
+    })
+    .subscribe((status) => {
+      if (status === "SUBSCRIBED") ch.track({ label: myLabel(), uid: me.id }).catch(() => {});
+    });
   const { data, error } = await sb.from("messages").select("*").eq("chat_id", id).order("created_at");
   if (seq !== openSeq) return;
   if (error) { closeChat(); return fail(error); }
@@ -637,11 +688,13 @@ function addMessage(m, bulk = false) {
   const node = renderMessage(m);
   const t = ms(m.created_at);
   node.dataset.t = t;
+  const nodes = box.querySelectorAll(".msg");
   let before = null;
-  if (box.lastElementChild && +box.lastElementChild.dataset.t > t) {
-    before = [...box.children].find((c) => +c.dataset.t > t) || null;
+  if (nodes.length && +nodes[nodes.length - 1].dataset.t > t) {
+    before = [...nodes].find((c) => +c.dataset.t > t) || null;
   }
   box.insertBefore(node, before);
+  relayoutSoon();
   msgEls.set(m.id, node);
   msgData.set(m.id, m);
   notePreview(m);
@@ -650,6 +703,7 @@ function addMessage(m, bulk = false) {
 
 function removeMessage(id) {
   msgEls.get(id)?.remove();
+  relayoutSoon();
   msgEls.delete(id);
   msgData.delete(id);
   if (selected.delete(id)) updateSelection();
@@ -657,18 +711,63 @@ function removeMessage(id) {
   if (!$("#viewer").hidden && viewerList.includes(id)) refreshViewer(id);
 }
 
+/** Day separators, sender grouping and the details panel, after messages change. */
+let relayoutQueued = false;
+function relayoutSoon() {
+  if (relayoutQueued) return;
+  relayoutQueued = true;
+  requestAnimationFrame(() => { relayoutQueued = false; relayout(); });
+}
+const sameGroup = (a, b) => a && b && a.sender_id === b.sender_id && a.sender_label === b.sender_label
+  && new Date(a.created_at).toDateString() === new Date(b.created_at).toDateString()
+  && Math.abs(ms(a.created_at) - ms(b.created_at)) < 10 * 60e3;
+function dayLabel(t) {
+  const d = new Date(t), today = new Date();
+  const y = new Date(); y.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === y.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" });
+}
+function relayout() {
+  const box = $("#messages");
+  box.querySelectorAll(".day").forEach((d) => d.remove());
+  const nodes = [...box.querySelectorAll(".msg")];
+  let prevDay = null, prev = null;
+  nodes.forEach((n, i) => {
+    const m = msgData.get(n.dataset.id);
+    const day = new Date(+n.dataset.t).toDateString();
+    if (day !== prevDay) {
+      box.insertBefore(el("div", { className: "day" }, el("span", { textContent: dayLabel(+n.dataset.t) })), n);
+      prevDay = day;
+      prev = null;
+    }
+    const next = nodes[i + 1] && msgData.get(nodes[i + 1].dataset.id);
+    n.classList.toggle("first", !sameGroup(prev, m));
+    n.classList.toggle("last", !sameGroup(m, next));
+    prev = m;
+  });
+  renderDetails();
+}
+
+let pinned = true;   // the user is at the bottom of the chat (so growing content keeps it there)
+$("#scroller").addEventListener("scroll", () => {
+  const sc = $("#scroller");
+  pinned = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
+}, { passive: true });
+
 function scrollToBottom() {
+  pinned = true;
   const s = $("#scroller");
   requestAnimationFrame(() => (s.scrollTop = s.scrollHeight));
 }
 
 function closeChat() {
   openSeq++;
-  if (msgChannel) sb.removeChannel(msgChannel);
-  msgChannel = null;
+  dropMsgChannel();
   currentId = null;
   exitSelect();
   closeViewer();
+  online = [];
   $("#chatPane").hidden = true;
   $("#noChat").hidden = false;
   document.body.classList.remove("in-chat");
@@ -681,15 +780,31 @@ function renderChatHeader() {
   if (!c) return;
   $("#chatName").textContent = c.name;
   const t = $("#chatTimer");
-  const n = guestsOf(c).length + 1;   // + the owner's own account
   const by = isOwner(c) ? "you" : c.owner_name || "someone";
-  t.replaceChildren(timePill(c, "Disappears in ", ""),
-    el("span", { className: "head-meta" }, "Shared by ", el("b", { textContent: by }),
-      isOwner(c) ? ` · ${n} device${n > 1 ? "s" : ""}` : ""));
+  const n = online.length;
+  t.replaceChildren(el("span", { className: "head-meta" }, "Shared by ", el("b", { textContent: by }),
+    n ? ` · ${n} device${n > 1 ? "s" : ""} online` : ""));
+  $("#headAvatars").replaceChildren(...online.slice(0, 4).map((d) => letterAvatar(d.label, d.uid)));
+  const soon = ms(c.expires_at) - Date.now() < 3600e3;
+  const bar = $("#lifebar");
+  bar.classList.toggle("soon", soon);
+  bar.querySelector("i").style.width = `${100 * lifeLeft(c)}%`;
+  bar.querySelector("span").textContent = isLive(c) ? `Disappears in ${leftShort(c)}` : "Expired";
   document.body.classList.toggle("owner", isOwner(c));
   const expired = !isLive(c);
   $("#textInput").disabled = expired;
   $("#sendBtn").disabled = expired;
+}
+
+const DL_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const extOf = (name) => (name.includes(".") ? name.split(".").pop() : "file").slice(0, 4).toUpperCase();
+const isImage = (m) => /^image\/(png|jpe?g|gif|webp|avif|bmp)$/.test(m.content_type || "");
+
+function downloadLink(m, cls = "dl-btn") {
+  const a = el("a", { className: cls, rel: "noopener", title: `Download ${m.file_name}`, ariaLabel: `Download ${m.file_name}` });
+  a.innerHTML = DL_ICON;
+  urlFor(m.storage_path, m.file_name).then((u) => (a.href = u)).catch(() => { a.classList.add("gone"); a.title = "No longer available"; });
+  return a;
 }
 
 function renderMessage(m) {
@@ -702,27 +817,29 @@ function renderMessage(m) {
 
   if (m.kind === "file") {
     const type = m.content_type || "";
-    if (/^image\/(png|jpe?g|gif|webp|avif|bmp)$/.test(type)) {
-      const img = el("img", { className: "thumb", alt: m.file_name, loading: "lazy" });
-      img.dataset.id = m.id;
-      img.onclick = () => openViewer(m.id);
-      urlFor(m.storage_path).then((u) => { img.src = u; })
-        .catch(() => { img.alt = "(file no longer available)"; });
-      bubble.append(img);
-    } else if (/^video\//.test(type)) {
-      const v = el("video", { className: "thumb", controls: true, preload: "metadata" });
-      urlFor(m.storage_path).then((u) => (v.src = u)).catch(() => {});
-      bubble.append(v);
-    }
-    const ext = (m.file_name.includes(".") ? m.file_name.split(".").pop() : "file").slice(0, 4).toUpperCase();
-    const dl = el("a", { className: "btn small", textContent: "Download", rel: "noopener" });
-    urlFor(m.storage_path, m.file_name).then((u) => (dl.href = u)).catch(() => { dl.textContent = "Unavailable"; });
-    bubble.append(el("div", { className: "file" },
-      el("span", { className: "ext", textContent: ext }),
+    const fileBar = el("div", { className: "file" },
+      el("span", { className: "ext", textContent: extOf(m.file_name) }),
       el("div", { className: "file-info" },
         el("div", { className: "file-name", textContent: m.file_name, title: m.file_name }),
-        el("div", { className: "file-size", textContent: human(m.file_size || 0) })),
-      dl));
+        el("div", { className: "file-size", textContent: `${extOf(m.file_name)} · ${human(m.file_size || 0)}` })),
+      downloadLink(m));
+    if (isImage(m) || /^video\//.test(type)) {
+      bubble.classList.add("media");
+      if (isImage(m)) {
+        const img = el("img", { className: "thumb", alt: m.file_name, loading: "lazy" });
+        img.dataset.id = m.id;
+        img.onclick = () => openViewer(m.id);
+        img.onload = () => { if (pinned) scrollToBottom(); };
+        urlFor(m.storage_path).then((u) => { img.src = u; })
+          .catch(() => { img.alt = "(file no longer available)"; });
+        bubble.append(img);
+      } else {
+        const v = el("video", { className: "thumb", controls: true, preload: "metadata" });
+        urlFor(m.storage_path).then((u) => (v.src = u)).catch(() => {});
+        bubble.append(v);
+      }
+    }
+    bubble.append(fileBar);
   } else {
     const t = el("div", { className: "text" });
     linkify(t, m.body || "");
@@ -741,8 +858,14 @@ function renderMessage(m) {
     del.onclick = () => deleteMessage(m);
     actions.append(del);
   }
-  wrap.append(el("span", { className: "tick", ariaHidden: "true" }), bubble, el("div", { className: "meta" },
-    el("span", { textContent: `${m.sender_label || "?"} · ${fmtTime(ms(m.created_at))}` }), actions));
+  const [who, ...dev] = (m.sender_label || "?").split(" · ");
+  const time = new Date(ms(m.created_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  wrap.append(...[
+    el("span", { className: "tick", ariaHidden: "true" }),
+    mine ? null : el("div", { className: "sender" }, el("b", { textContent: who }), dev.length ? ` · ${dev.join(" · ")}` : ""),
+    el("div", { className: "row" }, mine ? null : letterAvatar(who, m.sender_id, "msg-av"), bubble),
+    el("div", { className: "meta" }, el("span", { className: "time", textContent: time }), actions),
+  ].filter(Boolean));
   return wrap;
 }
 
@@ -932,6 +1055,15 @@ function makeCode() {
   return [...a].map((x) => CODE_ALPHABET[x % CODE_ALPHABET.length]).join("");
 }
 
+async function createCode(chatId) {
+  const code = makeCode();
+  check(await sb.from("codes").insert({ code, chat_id: chatId, expires_at: new Date(Date.now() + CODE_TTL).toISOString() }));
+  const entry = { code, expires: Date.now() + CODE_TTL };
+  codes.set(chatId, entry);
+  renderDetails();
+  return entry;
+}
+
 async function showAddDevice(chatId) {
   const codeEl = el("div", { className: "big-code", textContent: "…" });
   const timer = el("div", { className: "muted center-text" });
@@ -942,11 +1074,10 @@ async function showAddDevice(chatId) {
     el("p", { className: "muted small-text", textContent: "It works once and expires in 10 minutes. That device can then see only this chat, until the chat expires or you remove the device." }));
   let tick, expires = 0;
   const generate = async () => {
-    const code = makeCode();
     codeEl.textContent = "…";
-    check(await sb.from("codes").insert({ code, chat_id: chatId, expires_at: new Date(Date.now() + CODE_TTL).toISOString() }));
-    expires = Date.now() + CODE_TTL;
-    codeEl.textContent = prettyCode(code);
+    const entry = await createCode(chatId);
+    expires = entry.expires;
+    codeEl.textContent = prettyCode(entry.code);
   };
   const done = modal({
     title: "Add a device", body,
@@ -1329,3 +1460,82 @@ $("#searchInput").addEventListener("keydown", (e) => {
   if (e.key === "Escape") { e.target.value = ""; chatQuery = ""; renderChatList(); }
   if (e.key === "Enter") $("#chatList li")?.click();
 });
+
+// ------------------------------------------------------------------ chat details (right panel, wide screens)
+function renderDetails() {
+  const c = chats.get(currentId);
+  if (!c) return;
+  const left = Math.max(0, ms(c.expires_at) - Date.now());
+  const h = Math.floor(left / 3600e3), m = Math.floor((left % 3600e3) / 60e3);
+  $("#details .time-card").classList.toggle("soon", left < 3600e3);
+  $("#dTime").textContent = left ? `${h}:${String(m).padStart(2, "0")}` : "0:00";
+  $("#dTimeSub").textContent = left ? "hours · everything is deleted after" : "expired · being deleted";
+
+  // join code (owner only)
+  $("#dCodeSec").hidden = !isOwner(c) || !isLive(c);
+  renderCodeBox();
+
+  // files, newest first
+  const files = [...msgData.values()].filter((x) => x.kind === "file").sort((a, b) => ms(b.created_at) - ms(a.created_at));
+  $("#dFilesLabel").textContent = `Files · ${files.length}`;
+  const fl = $("#dFiles");
+  fl.replaceChildren();
+  if (!files.length) fl.append(el("li", { className: "muted small-text", textContent: "Files you send show up here." }));
+  for (const f of files) {
+    const tile = el("span", { className: "ext", textContent: extOf(f.file_name) });
+    if (isImage(f)) urlFor(f.storage_path).then((u) => { tile.textContent = ""; tile.style.backgroundImage = `url("${u}")`; tile.classList.add("pic"); }).catch(() => {});
+    const li = el("li", { className: "d-file" }, tile,
+      el("div", { className: "file-info" },
+        el("div", { className: "file-name", textContent: f.file_name, title: f.file_name }),
+        el("div", { className: "muted small-text", textContent: `${human(f.file_size || 0)} · ${(f.sender_label || "?").split(" · ")[0]}` })),
+      downloadLink(f, "dl-btn small"));
+    li.onclick = (e) => {
+      if (e.target.closest("a")) return;
+      if (isImage(f)) openViewer(f.id);
+      else msgEls.get(f.id)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+    fl.append(li);
+  }
+
+  // devices: who is online now + (for the owner) every device that was added
+  const devices = new Map();
+  for (const d of online) devices.set(`${d.uid}|${d.label}`, { ...d, on: true });
+  for (const g of guestsOf(c)) {
+    const k = `${g.user_id}|${g.label}`;
+    if (!devices.has(k)) devices.set(k, { label: g.label || "Device", uid: g.user_id, on: false });
+  }
+  const list = [...devices.values()].sort((a, b) => (!!b.me - !!a.me) || (!!b.on - !!a.on));
+  $("#dDevicesLabel").textContent = `Devices · ${list.length}`;
+  const dl = $("#dDevices");
+  dl.replaceChildren();
+  for (const d of list) {
+    const [who, ...dev] = d.label.split(" · ");
+    dl.append(el("li", { className: "d-device" + (d.on ? " on" : "") },
+      letterAvatar(who, d.uid),
+      el("span", { className: "d-name" }, el("b", { textContent: d.me ? "You" : who }), dev.length ? ` · ${dev.join(" · ")}` : ""),
+      el("span", { className: "online-dot", title: d.on ? "Online now" : "Offline" })));
+  }
+}
+
+function renderCodeBox() {
+  const box = $("#dCode");
+  const entry = codes.get(currentId);
+  const left = entry ? entry.expires - Date.now() : 0;
+  if (!entry || left <= 0) {
+    if (box.dataset.state === "none") return;
+    box.dataset.state = "none";
+    const b = el("button", { className: "code-get", type: "button", textContent: entry ? "Code expired · get a new one" : "Get a code for another device" });
+    b.onclick = async () => { b.disabled = true; try { await createCode(currentId); } catch (e) { fail(e); b.disabled = false; } };
+    box.replaceChildren(b);
+    return;
+  }
+  const timer = `expires in ${Math.floor(left / 60e3)}:${String(Math.floor((left % 60e3) / 1e3)).padStart(2, "0")} · works once`;
+  if (box.dataset.state === entry.code) { box.querySelector(".code-timer").textContent = timer; return; }
+  box.dataset.state = entry.code;
+  const copy = el("button", { className: "ghost icon", type: "button", title: "Copy code", ariaLabel: "Copy code" });
+  copy.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="8" y="8" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+  copy.onclick = () => copyText(prettyCode(entry.code));
+  box.replaceChildren(el("div", { className: "code-box" }, el("span", { className: "code-text", textContent: prettyCode(entry.code) }), copy),
+    el("div", { className: "code-timer muted small-text", textContent: timer }));
+}
+setInterval(() => { if (currentId && codes.has(currentId)) renderCodeBox(); }, 1000);

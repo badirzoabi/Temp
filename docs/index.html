@@ -10,7 +10,7 @@
   <link rel="icon" href="favicon-64.png?v=2" sizes="64x64">
   <link rel="icon" href="icon-192.png?v=2" sizes="192x192">
   <link rel="apple-touch-icon" href="apple-touch-icon.png?v=2">
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <div id="loading" class="fill center"><div class="logo">temp</div></div>
@@ -65,15 +65,17 @@
             <svg viewBox="0 0 24 24" width="22" height="22"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <div class="chat-title">
-            <h2 id="chatName"></h2>
+            <h2 id="chatName" dir="auto"></h2>
             <span id="chatTimer" class="timer"></span>
           </div>
           <div class="head-actions">
+            <div id="headAvatars" class="head-avatars"></div>
             <button id="addDeviceBtn" class="primary owner-only">Add device</button>
             <button id="moreBtn" class="ghost icon" title="Chat options" aria-label="Chat options">
               <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg>
             </button>
           </div>
+          <div id="lifebar" class="lifebar"><div class="track"><i></i></div><span></span></div>
         </header>
         <div id="scroller">
           <div id="messages"></div>
@@ -81,14 +83,17 @@
         </div>
         <div id="dropHint" class="fill center">Drop files to send them</div>
         <form id="composer">
-          <label class="ghost icon attach" title="Send files" aria-label="Send files">
-            <svg viewBox="0 0 24 24" width="22" height="22"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <input type="file" id="fileInput" multiple hidden>
-          </label>
-          <textarea id="textInput" rows="1" placeholder="Type, paste or drop anything…"></textarea>
-          <button class="primary send" id="sendBtn" aria-label="Send">
-            <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 12l16-8-6 16-2.5-6.5z" fill="currentColor"/></svg>
-          </button>
+          <div class="composer-box">
+            <label class="attach" title="Send files" aria-label="Send files">
+              <svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              <input type="file" id="fileInput" multiple hidden>
+            </label>
+            <textarea id="textInput" rows="1" placeholder="Type, paste or drop anything…"></textarea>
+            <button class="primary send" id="sendBtn" aria-label="Send">
+              <span>Send</span>
+              <svg viewBox="0 0 24 24" width="16" height="16"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
         </form>
         <div id="selectBar">
           <button id="selCancel" class="ghost small" type="button">Cancel</button>
@@ -100,6 +105,27 @@
         </div>
       </div>
     </main>
+
+    <aside id="details" aria-label="Chat details">
+      <h3>Chat details</h3>
+      <div class="time-card">
+        <div class="d-label">Time left</div>
+        <div id="dTime" class="big-time"></div>
+        <div id="dTimeSub" class="small-text"></div>
+      </div>
+      <section id="dCodeSec" class="owner-only-block">
+        <div class="d-label">Join code</div>
+        <div id="dCode"></div>
+      </section>
+      <section>
+        <div id="dFilesLabel" class="d-label">Files</div>
+        <ul id="dFiles" class="d-list"></ul>
+      </section>
+      <section>
+        <div id="dDevicesLabel" class="d-label">Devices</div>
+        <ul id="dDevices" class="d-list"></ul>
+      </section>
+    </aside>
   </section>
 
   <div id="viewer" hidden>
@@ -122,6 +148,6 @@
 
   <dialog id="modal"><form method="dialog" id="modalForm"></form></dialog>
   <div id="toast" role="status"></div>
-  <script type="module" src="app.js?v=5"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>
