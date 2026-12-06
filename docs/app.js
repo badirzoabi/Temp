@@ -983,12 +983,11 @@ async function downloadZip(id, only = null) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
   };
-  const msgs = only || await sb.from("messages").select("*").eq("chat_id", id).order("created_at").then(check);
+  const msgs = [...(only || await sb.from("messages").select("*").eq("chat_id", id).order("created_at").then(check))]
+    .sort((a, b) => ms(a.created_at) - ms(b.created_at));
   if (!msgs.length) return toast("This chat is empty");
   if (!msgs.some((m) => m.kind === "file")) {   // text only: a plain .txt is enough
-    const lines = [c.name, `Exported from Temp on ${new Date().toLocaleString()}`, "=".repeat(40), ""];
-    for (const m of msgs) lines.push(`[${new Date(m.created_at).toLocaleString()}] ${m.sender_label || "?"}:`, m.body, "");
-    save(new Blob([lines.join("\r\n")], { type: "text/plain;charset=utf-8" }), `${zipSafe(c.name)} ${stamp}.txt`);
+    save(new Blob(["﻿" + transcriptText(c, msgs, new Map())], { type: "text/plain;charset=utf-8" }), `${zipSafe(c.name)} ${stamp}.txt`);
     return toast("Downloaded");
   }
   toast("Preparing the .zip…");
@@ -1002,15 +1001,10 @@ async function downloadZip(id, only = null) {
     used.add((dir + n).toLowerCase());
     return dir + n;
   };
-  const total = msgs.filter((m) => m.kind === "file").length;
-  let done = 0, failed = 0;
-  const lines = [c.name, `Exported from Temp on ${new Date().toLocaleString()}`, "=".repeat(40), ""];
-  for (const m of msgs) {
-    const head = `[${new Date(m.created_at).toLocaleString()}] ${m.sender_label || "?"}`;
-    if (m.kind === "text") {
-      lines.push(`${head}:`, m.body, "");
-      continue;
-    }
+  const fileMsgs = msgs.filter((m) => m.kind === "file");
+  const paths = new Map();   // message id -> path inside the zip (missing = could not be downloaded)
+  let done = 0;
+  for (const m of fileMsgs) {
     const type = m.content_type || "";
     const dir = type.startsWith("image/") ? "images/" : type.startsWith("video/") ? "videos/" : "files/";
     const path = unique(dir, zipSafe(m.file_name));
@@ -1018,18 +1012,133 @@ async function downloadZip(id, only = null) {
       const res = await fetch(await urlFor(m.storage_path));
       if (!res.ok) throw new Error(res.status);
       zip.file(path, await res.blob(), { binary: true });
-      lines.push(`${head}: [${path}] (${human(m.file_size || 0)})`, "");
-    } catch {
-      failed++;
-      lines.push(`${head}: ${m.file_name} (could not be downloaded)`, "");
-    }
-    toast(`Preparing the .zip… ${++done}/${total} files`);
+      paths.set(m.id, path);
+    } catch { /* listed as missing in the transcript */ }
+    toast(`Preparing the .zip… ${++done}/${fileMsgs.length} files`);
   }
-  zip.file("chat.txt", lines.join("\r\n"), { compression: "DEFLATE" });
+  const failed = fileMsgs.length - paths.size;
+  zip.file("chat.txt", "﻿" + transcriptText(c, msgs, paths), { compression: "DEFLATE" });
+  zip.file("chat.html", transcriptHtml(c, msgs, paths), { compression: "DEFLATE" });
   // images/videos are already compressed, so files are stored as-is (fast)
   const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
   save(blob, `${zipSafe(c.name)} ${stamp}.zip`);
   toast(failed ? `Downloaded, but ${failed} file(s) were missing` : `Downloaded ${human(blob.size)}`, failed > 0);
+}
+
+// ---- transcripts for the export
+const tTime = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const tDay = (t) => new Date(t).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const kindWord = (m) => ((m.content_type || "").startsWith("image/") ? "Photo" : (m.content_type || "").startsWith("video/") ? "Video" : "File");
+
+/** Messages split into days, and each day into runs from the same sender. */
+function groupForExport(msgs) {
+  const days = [];
+  for (const m of msgs) {
+    const day = new Date(m.created_at).toDateString();
+    let d = days[days.length - 1];
+    if (!d || d.key !== day) days.push(d = { key: day, t: m.created_at, groups: [] });
+    let g = d.groups[d.groups.length - 1];
+    if (!g || g.label !== (m.sender_label || "?") || g.sender !== m.sender_id) d.groups.push(g = { label: m.sender_label || "?", sender: m.sender_id, msgs: [] });
+    g.msgs.push(m);
+  }
+  return days;
+}
+
+function exportSummary(c, msgs, paths) {
+  const files = msgs.filter((m) => m.kind === "file");
+  const count = (dir) => [...paths.values()].filter((p) => p.startsWith(dir)).length;
+  const folders = [["images/", count("images/")], ["videos/", count("videos/")], ["files/", count("files/")]].filter(([, n]) => n);
+  const senders = [...new Set(msgs.map((m) => m.sender_label || "?"))];
+  const first = msgs[0].created_at, last = msgs[msgs.length - 1].created_at;
+  return [
+    ["Exported", `${tDay(Date.now())}, ${tTime(Date.now())}`],
+    ["Period", tDay(first) === tDay(last) ? `${tDay(first)}, ${tTime(first)} – ${tTime(last)}` : `${tDay(first)} – ${tDay(last)}`],
+    ["Messages", `${msgs.length}${files.length ? ` (${files.length} file${files.length > 1 ? "s" : ""})` : ""}`],
+    ["People", senders.join(", ")],
+    ...(folders.length ? [["Folders", folders.map(([d, n]) => `${d} (${n})`).join(", ")]] : []),
+  ];
+}
+
+function transcriptText(c, msgs, paths) {
+  const W = 56;
+  const out = [c.name, "─".repeat(W)];
+  for (const [k, v] of exportSummary(c, msgs, paths)) out.push(`${k.padEnd(10)}${v}`);
+  out.push("─".repeat(W));
+  for (const day of groupForExport(msgs)) {
+    const title = ` ${tDay(day.t)} `;
+    out.push("", "", `══${title}${"═".repeat(Math.max(4, W - 2 - title.length))}`);
+    for (const g of day.groups) {
+      out.push("", g.label);
+      for (const m of g.msgs) {
+        const time = tTime(m.created_at);
+        const pad = " ".repeat(time.length + 4);
+        let body;
+        if (m.kind === "text") body = m.body || "";
+        else {
+          const path = paths.get(m.id);
+          body = path ? `[${kindWord(m)}] ${path}  (${human(m.file_size || 0)})`
+            : `[${kindWord(m)}] ${m.file_name}  (${human(m.file_size || 0)}, not included: could not be downloaded)`;
+        }
+        body.split(/\r?\n/).forEach((line, i) => out.push(i ? pad + line : `  ${time}  ${line}`));
+      }
+    }
+  }
+  out.push("", "", "─".repeat(W), "Tip: open chat.html in a browser to see the chat with its photos.");
+  return out.join("\r\n") + "\r\n";
+}
+
+function transcriptHtml(c, msgs, paths) {
+  const esc = (t) => String(t).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+  const linkified = (t) => esc(t).replace(/(https?:\/\/[^\s<]+[^\s<.,:;"')\]!?])/g, '<a href="$1">$1</a>');
+  const href = (p) => p.split("/").map(encodeURIComponent).join("/");
+  const mine = new Set([me?.id]);
+  let body = "";
+  for (const day of groupForExport(msgs)) {
+    body += `<div class="day"><span>${esc(tDay(day.t))}</span></div>`;
+    for (const g of day.groups) {
+      const side = mine.has(g.sender) ? "me" : "them";
+      body += `<div class="group ${side}"><div class="who">${esc(g.label)}</div>`;
+      for (const m of g.msgs) {
+        let inner;
+        const path = paths.get(m.id);
+        if (m.kind === "text") inner = `<div class="text" dir="auto">${linkified(m.body || "")}</div>`;
+        else if (path && (m.content_type || "").startsWith("image/")) inner = `<a href="${href(path)}"><img src="${href(path)}" alt="${esc(m.file_name)}" loading="lazy"></a>`;
+        else if (path && (m.content_type || "").startsWith("video/")) inner = `<video src="${href(path)}" controls preload="metadata"></video>`;
+        else inner = "";
+        if (m.kind === "file") {
+          inner += `<div class="file"><span class="ext">${esc(extOf(m.file_name))}</span><span class="fn">${path ? `<a href="${href(path)}">${esc(m.file_name)}</a>` : `${esc(m.file_name)} <em>(not included)</em>`}<small>${esc(human(m.file_size || 0))}</small></span></div>`;
+        }
+        body += `<div class="msg"><div class="bubble${m.kind === "file" ? " media" : ""}">${inner}</div><time>${esc(tTime(m.created_at))}</time></div>`;
+      }
+      body += `</div>`;
+    }
+  }
+  const summary = exportSummary(c, msgs, paths).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(c.name)} · Temp</title>
+<style>
+:root { --accent: #5b5bf0; --bg: #f4f5fa; --panel: #fff; --line: #e3e5ee; --text: #1b1e2b; --muted: #7b8196; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0f1117; --panel: #171a23; --line: #262a36; --text: #e8eaf2; --muted: #8a90a6; } }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 60px; }
+header { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; margin-bottom: 8px; }
+h1 { margin: 0 0 10px; font-size: 22px; } h1::after { content: " · temp."; color: var(--accent); font-size: 14px; font-weight: 700; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0; font-size: 13.5px; } dt { color: var(--muted); } dd { margin: 0; }
+.day { text-align: center; margin: 22px 0 6px; } .day span { font-size: 12.5px; font-weight: 600; color: var(--muted); background: var(--panel); border: 1px solid var(--line); padding: 3px 12px; border-radius: 999px; }
+.group { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 12px; }
+.group.me { align-items: flex-end; }
+.who { font-size: 12.5px; color: var(--muted); font-weight: 600; padding: 0 4px; }
+.msg { display: flex; align-items: flex-end; gap: 6px; max-width: 85%; } .me .msg { flex-direction: row-reverse; }
+time { font-size: 11.5px; color: var(--muted); flex: none; }
+.bubble { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 8px 12px; min-width: 0; overflow-wrap: anywhere; }
+.me .bubble { background: var(--accent); border-color: var(--accent); color: #fff; } .me .bubble a { color: #fff; }
+.text { white-space: pre-wrap; }
+.bubble.media { padding: 6px; } .bubble img, .bubble video { display: block; max-width: 100%; max-height: 420px; border-radius: 11px; }
+.file { display: flex; align-items: center; gap: 10px; padding: 6px; } .ext { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; font-size: 10.5px; font-weight: 800; background: rgba(127,127,160,.18); flex: none; }
+.fn { display: flex; flex-direction: column; min-width: 0; font-weight: 600; } .fn small { font-weight: 400; opacity: .75; }
+</style></head>
+<body><main><header><h1>${esc(c.name)}</h1><dl>${summary}</dl></header>${body}</main></body></html>`;
 }
 
 async function showDevices(chatId) {
