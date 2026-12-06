@@ -553,3 +553,9 @@ body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
 .msg.mine .bubble:not(.media) .view-btn { background: rgba(255,255,255,.22); color: #fff; }
 #pdfPages { display: block; }
 .pdf-page { margin: 0 auto 14px; }
+.d-view {
+  width: 30px; height: 30px; padding: 0; border-radius: 8px; flex: none; display: inline-grid; place-items: center;
+  background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: transparent; color: var(--accent);
+}
+.d-view:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.d-file { gap: 8px; }

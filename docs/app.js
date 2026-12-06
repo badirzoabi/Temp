@@ -1499,6 +1499,7 @@ function renderDetails() {
       el("div", { className: "file-info" },
         el("div", { className: "file-name", textContent: f.file_name, title: f.file_name }),
         el("div", { className: "muted small-text", textContent: `${human(f.file_size || 0)} · ${(f.sender_label || "?").split(" · ")[0]}` })),
+      (isImage(f) || isPdf(f)) ? viewButton() : null,
       downloadLink(f, "dl-btn small"));
     li.onclick = (e) => {
       if (e.target.closest("a")) return;
@@ -1527,6 +1528,14 @@ function renderDetails() {
       el("span", { className: "d-name" }, el("b", { textContent: d.me ? "You" : who }), dev.length ? ` · ${dev.join(" · ")}` : ""),
       el("span", { className: "online-dot", title: d.on ? "Online now" : "Offline" })));
   }
+}
+
+const EYE_ICON = '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+/** "View" button for the files list (the row's click handler opens the viewer). */
+function viewButton() {
+  const b = el("button", { className: "d-view", type: "button", title: "View", ariaLabel: "View" });
+  b.innerHTML = EYE_ICON;
+  return b;
 }
 
 function renderCodeBox() {
