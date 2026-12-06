@@ -10,6 +10,8 @@ const MAX_TEXT = 50000;               // keep in sync with schema.sql
 const BUCKET = "temp";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 const APP_URL = new URL(".", location.href).href;          // works on a sub-path (GitHub Pages)
+const DURATIONS = [3, 6, 12, 24];                          // hours a chat can last
+const AUTO_LEAD = 3 * 60e3;                                // auto download this long before a chat expires
 
 // ------------------------------------------------------------------ setup
 const $ = (s) => document.querySelector(s);
@@ -37,7 +39,10 @@ let chatsLoaded = false;
 let currentId = null;
 let msgChannel = null;
 let openSeq = 0;
-const msgEls = new Map();
+const msgEls = new Map();         // message id -> element (open chat)
+const msgData = new Map();        // message id -> row (open chat)
+let selecting = false;
+const selected = new Set();
 const urlCache = new Map();
 let redeeming = false;
 let openWhenReady = null;
@@ -135,7 +140,7 @@ const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
 
 // ------------------------------------------------------------------ modal
 /** Show a dialog. `buttons`: [{label, value, primary, danger}]. Resolves to {value, input}. */
-function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", primary: true }], onOpen, stacked = false }) {
+function modal({ title, body, input, after, buttons = [{ label: "OK", value: "ok", primary: true }], onOpen, stacked = false }) {
   const dlg = $("#modal"), form = $("#modalForm");
   form.replaceChildren();
   if (title) form.append(el("h3", { textContent: title }));
@@ -144,8 +149,13 @@ function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", prim
   if (input) {
     inp = el("input", { value: input.value || "", placeholder: input.placeholder || "", maxLength: input.maxLength || 80 });
     inp.className = "modal-input";
+    // Enter = the OK button (otherwise the form would submit with the first button, Cancel)
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("#modal").close(buttons.some((b) => b.value === "ok") ? "ok" : "cancel"); }
+    });
     form.append(inp);
   }
+  if (after) form.append(after);
   const menu = el("menu", { className: stacked ? "stacked" : "" });
   for (const b of buttons) {
     const btn = el("button", { textContent: b.label, value: b.value });
@@ -359,6 +369,7 @@ function chatsChanged() {
     else if (isAnon() && live.length === 1) openChat(live[0].id);
   }
   if (firstLoad) handleSharedContent().catch(fail);
+  checkAutoDownloads();
 }
 
 const liveChats = () => [...chats.values()].filter(isLive).sort((a, b) => ms(b.created_at) - ms(a.created_at));
@@ -374,6 +385,7 @@ function renderChatList() {
     const sub = isOwner(c)
       ? `${timeLeft(c)}${devices ? ` · ${devices} extra device${devices > 1 ? "s" : ""}` : ""}`
       : `${timeLeft(c)} · shared by ${c.owner_name || "someone"}`;
+    const auto = isAuto(c.id) ? el("span", { className: "auto-badge", title: "Auto download is on for this device", textContent: "⤓" }) : null;
     const more = el("button", { className: "ghost icon chat-more", type: "button", title: "Options: code, download, rename…", ariaLabel: "Chat options" });
     more.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg>';
     more.onclick = (e) => { e.stopPropagation(); chatMenu(c.id); };
@@ -381,33 +393,101 @@ function renderChatList() {
       el("div", { className: "chat-text" },
         el("div", { className: "chat-name", textContent: c.name }),
         el("div", { className: "chat-sub", textContent: sub })),
-      more);
+      auto, more);
     if (ms(c.expires_at) - Date.now() < 3600e3) li.classList.add("soon");
     li.onclick = () => openChat(c.id);
     list.append(li);
   }
 }
 
-async function createChat(name) {
+async function createChat(name, hours = 24) {
   const row = check(await sb.from("chats")
-    .insert({ name, owner_name: firstName(), expires_at: new Date(Date.now() + H24).toISOString() })
+    .insert({ name, owner_name: firstName(), expires_at: new Date(Date.now() + hours * 3600e3).toISOString() })
     .select("*, chat_guests(user_id, label, joined_at)").single());
   chats.set(row.id, row);
   renderChatList();
   return row.id;
 }
 
+/** Segmented 3h / 6h / 12h / 24h picker. */
+function durationPicker(initial = 24) {
+  const box = el("div", { className: "seg", role: "radiogroup" });
+  box.value = initial;
+  for (const h of DURATIONS) {
+    const b = el("button", { type: "button", textContent: `${h}h`, className: h === initial ? "on" : "" });
+    b.setAttribute("role", "radio");
+    b.onclick = () => {
+      box.value = h;
+      box.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    };
+    box.append(b);
+  }
+  return box;
+}
+
+function switchRow(title, sub, on = false) {
+  const input = el("input", { type: "checkbox", className: "switch", checked: on });
+  const row = el("label", { className: "switch-row" },
+    el("span", {}, el("b", { textContent: title }), el("small", { className: "muted", textContent: sub })), input);
+  row.input = input;
+  return row;
+}
+
 $("#newChatBtn").onclick = async () => {
+  const dur = durationPicker(24);
+  const auto = switchRow("Auto download", "Save a .zip of the chat on this device just before it expires", false);
   const r = await modal({
     title: "New chat",
-    body: "Give it any name. It disappears after 24 hours (you can extend it).",
-    input: { placeholder: "e.g. Uni files, Work PC, Trip photos", maxLength: 60 },
+    input: { placeholder: "Name, e.g. Uni files, Work PC, Trip photos", maxLength: 60 },
+    after: el("div", { className: "new-opts" }, el("div", { className: "opt-label", textContent: "Disappears after" }), dur, auto),
     buttons: [{ label: "Cancel", value: "cancel" }, { label: "Create", value: "ok", primary: true }],
   });
   if (r.value !== "ok") return;
   const name = r.input || `Chat ${new Date().toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
-  try { openChat(await createChat(name)); } catch (e) { fail(e); }
+  try {
+    const id = await createChat(name, dur.value);
+    if (auto.input.checked) setAuto(id, true);
+    openChat(id);
+  } catch (e) { fail(e); }
 };
+
+// ---- auto download (a per-device setting, kept in this browser)
+const readJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || "{}"); } catch { return {}; } };
+const isAuto = (id) => !!readJSON("temp:autoDl")[id];
+function setAuto(id, on) {
+  const s = readJSON("temp:autoDl");
+  if (on) s[id] = Date.now(); else delete s[id];
+  localStorage.setItem("temp:autoDl", JSON.stringify(s));
+  renderChatList();
+}
+const autoBusy = new Set();
+
+async function checkAutoDownloads() {
+  if (!me || !chatsLoaded) return;
+  const s = readJSON("temp:autoDl");
+  const done = readJSON("temp:autoDlDone");
+  let pruned = false;
+  for (const id of Object.keys(s)) {
+    const c = chats.get(id);
+    if (!c) {
+      if (Date.now() - s[id] > 7 * H24) { delete s[id]; delete done[id]; pruned = true; }
+      continue;
+    }
+    const left = ms(c.expires_at) - Date.now();
+    // guests lose access at expiry; owners can still read it until the cleanup job runs
+    if (left > AUTO_LEAD || (left <= 0 && !isOwner(c))) continue;
+    if (done[id] === c.expires_at || autoBusy.has(id)) continue;
+    done[id] = c.expires_at;   // once per expiry time (extending the chat arms it again)
+    localStorage.setItem("temp:autoDlDone", JSON.stringify(done));
+    autoBusy.add(id);
+    toast(`“${c.name}” expires soon: downloading it`);
+    downloadZip(id).catch(fail).finally(() => autoBusy.delete(id));
+  }
+  if (pruned) {
+    localStorage.setItem("temp:autoDl", JSON.stringify(s));
+    localStorage.setItem("temp:autoDlDone", JSON.stringify(done));
+  }
+}
 
 // files of deleted/expired chats: remove them from Storage (listed by a database trigger)
 async function cleanupTrash() {
@@ -425,6 +505,7 @@ setInterval(() => {
   if (!me) return;
   renderChatList();
   if (currentId) renderChatHeader();
+  checkAutoDownloads();
 }, 30e3);
 
 // ------------------------------------------------------------------ chat view
@@ -434,7 +515,10 @@ async function openChat(id) {
   if (msgChannel) sb.removeChannel(msgChannel);
   currentId = id;
   localStorage.setItem("temp:lastChat", id);
+  exitSelect();
+  closeViewer();
   msgEls.clear();
+  msgData.clear();
   $("#messages").replaceChildren();
   $("#pending").replaceChildren();
   $("#noChat").hidden = true;
@@ -471,12 +555,16 @@ function addMessage(m, bulk = false) {
   }
   box.insertBefore(node, before);
   msgEls.set(m.id, node);
+  msgData.set(m.id, m);
   if (!bulk && (nearBottom || m.sender_id === me.id)) scrollToBottom();
 }
 
 function removeMessage(id) {
   msgEls.get(id)?.remove();
   msgEls.delete(id);
+  msgData.delete(id);
+  if (selected.delete(id)) updateSelection();
+  if (!$("#viewer").hidden && viewerList.includes(id)) refreshViewer(id);
 }
 
 function scrollToBottom() {
@@ -489,6 +577,8 @@ function closeChat() {
   if (msgChannel) sb.removeChannel(msgChannel);
   msgChannel = null;
   currentId = null;
+  exitSelect();
+  closeViewer();
   $("#chatPane").hidden = true;
   $("#noChat").hidden = false;
   document.body.classList.remove("in-chat");
@@ -513,6 +603,7 @@ function renderMessage(m) {
   const mine = m.sender_id === me.id;
   const c = chats.get(currentId);
   const wrap = el("div", { className: "msg" + (mine ? " mine" : "") });
+  wrap.dataset.id = m.id;
   const bubble = el("div", { className: "bubble" });
   const actions = el("div", { className: "actions" });
 
@@ -520,7 +611,9 @@ function renderMessage(m) {
     const type = m.content_type || "";
     if (/^image\/(png|jpe?g|gif|webp|avif|bmp)$/.test(type)) {
       const img = el("img", { className: "thumb", alt: m.file_name, loading: "lazy" });
-      urlFor(m.storage_path).then((u) => { img.src = u; img.onclick = () => window.open(u, "_blank", "noopener"); })
+      img.dataset.id = m.id;
+      img.onclick = () => openViewer(m.id);
+      urlFor(m.storage_path).then((u) => { img.src = u; })
         .catch(() => { img.alt = "(file no longer available)"; });
       bubble.append(img);
     } else if (/^video\//.test(type)) {
@@ -547,12 +640,15 @@ function renderMessage(m) {
     bubble.ondblclick = () => copyText(m.body || "");
   }
 
+  const sel = el("button", { className: "ghost small", textContent: "Select", type: "button" });
+  sel.onclick = () => enterSelect(m.id);
+  actions.append(sel);
   if (mine || isOwner(c)) {
     const del = el("button", { className: "ghost small danger-text", textContent: "Delete", type: "button" });
     del.onclick = () => deleteMessage(m);
     actions.append(del);
   }
-  wrap.append(bubble, el("div", { className: "meta" },
+  wrap.append(el("span", { className: "tick", ariaHidden: "true" }), bubble, el("div", { className: "meta" },
     el("span", { textContent: `${m.sender_label || "?"} · ${fmtTime(ms(m.created_at))}` }), actions));
   return wrap;
 }
@@ -569,6 +665,8 @@ async function deleteMessage(m) {
 $("#addDeviceBtn").onclick = () => showAddDevice(currentId);
 $("#moreBtn").onclick = () => chatMenu(currentId);
 
+const autoLabel = (id) => `Auto download before it expires: ${isAuto(id) ? "On" : "Off"}`;
+
 async function chatMenu(id) {
   const c = chats.get(id);
   if (!c) return;
@@ -577,13 +675,17 @@ async function chatMenu(id) {
     ? [
       ...(isLive(c) ? [{ label: "Add device (get a code)", value: "code", primary: true }] : []),
       { label: "Download as .zip", value: "zip" },
+      { label: "Select messages", value: "select" },
+      { label: autoLabel(id), value: "auto" },
       { label: "Rename", value: "rename" },
-      { label: "Reset to 24 hours", value: "extend" },
+      { label: "Change time left", value: "extend" },
       { label: `Devices with access (${guestsOf(c).length})`, value: "devices" },
       { label: "Delete chat", value: "delete", danger: true },
     ]
     : [
       { label: "Download as .zip", value: "zip", primary: true },
+      { label: "Select messages", value: "select" },
+      { label: autoLabel(id), value: "auto" },
       { label: "Leave chat", value: "leave", danger: true },
     ];
   const r = await modal({
@@ -597,6 +699,14 @@ async function chatMenu(id) {
       await showAddDevice(id);
     } else if (r.value === "zip") {
       await downloadZip(id);
+    } else if (r.value === "select") {
+      if (currentId !== id) await openChat(id);
+      enterSelect();
+    } else if (r.value === "auto") {
+      const on = !isAuto(id);
+      setAuto(id, on);
+      toast(on ? "This device will save a .zip just before the chat expires (keep Temp open in a tab)" : "Auto download is off");
+      if (on) checkAutoDownloads();
     } else if (r.value === "leave") {
       check(await sb.from("chat_guests").delete().eq("chat_id", id).eq("user_id", me.id));
       if (currentId === id) closeChat();
@@ -609,9 +719,17 @@ async function chatMenu(id) {
       });
       if (n.value === "ok" && n.input) { check(await sb.from("chats").update({ name: n.input }).eq("id", id)); await loadChats(); }
     } else if (r.value === "extend") {
-      check(await sb.from("chats").update({ expires_at: new Date(Date.now() + H24).toISOString() }).eq("id", id));
+      const t = await modal({
+        title: "Change time left",
+        body: `Now: ${timeLeft(c)}. From now on, the chat will last:`,
+        buttons: [...DURATIONS.map((h) => ({ label: `${h} hours`, value: String(h) })), { label: "Cancel", value: "cancel" }],
+        stacked: true,
+      });
+      const h = +t.value;
+      if (!DURATIONS.includes(h)) return;
+      check(await sb.from("chats").update({ expires_at: new Date(Date.now() + h * 3600e3).toISOString() }).eq("id", id));
       await loadChats();
-      toast("The chat now lasts another 24 hours");
+      toast(`The chat now lasts ${h} more hours`);
     } else if (r.value === "devices") {
       await showDevices(id);
     } else if (r.value === "delete") {
@@ -633,14 +751,28 @@ async function chatMenu(id) {
 // ---- export a chat: chat.txt + images/ + videos/ + files/
 const zipSafe = (n) => (n || "file").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 150) || "file";
 
-async function downloadZip(id) {
+/** Download a whole chat, or only the messages in `only` (from Select). */
+async function downloadZip(id, only = null) {
   const c = chats.get(id);
-  toast("Preparing the .zip…");
-  const [{ default: JSZip }, msgs] = await Promise.all([
-    import("https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm"),
-    sb.from("messages").select("*").eq("chat_id", id).order("created_at").then(check),
-  ]);
+  if (!c) return;
+  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ").replace(":", "-");
+  const save = (blob, name) => {
+    const a = el("a", { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
+  };
+  const msgs = only || await sb.from("messages").select("*").eq("chat_id", id).order("created_at").then(check);
   if (!msgs.length) return toast("This chat is empty");
+  if (!msgs.some((m) => m.kind === "file")) {   // text only: a plain .txt is enough
+    const lines = [c.name, `Exported from Temp on ${new Date().toLocaleString()}`, "=".repeat(40), ""];
+    for (const m of msgs) lines.push(`[${new Date(m.created_at).toLocaleString()}] ${m.sender_label || "?"}:`, m.body, "");
+    save(new Blob([lines.join("\r\n")], { type: "text/plain;charset=utf-8" }), `${zipSafe(c.name)} ${stamp}.txt`);
+    return toast("Downloaded");
+  }
+  toast("Preparing the .zip…");
+  const { default: JSZip } = await import("https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm");
   const zip = new JSZip();
   const used = new Set();
   const unique = (dir, name) => {
@@ -676,12 +808,7 @@ async function downloadZip(id) {
   zip.file("chat.txt", lines.join("\r\n"), { compression: "DEFLATE" });
   // images/videos are already compressed, so files are stored as-is (fast)
   const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
-  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ").replace(":", "-");
-  const a = el("a", { href: URL.createObjectURL(blob), download: `${zipSafe(c.name)} ${stamp}.zip` });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
+  save(blob, `${zipSafe(c.name)} ${stamp}.zip`);
   toast(failed ? `Downloaded, but ${failed} file(s) were missing` : `Downloaded ${human(blob.size)}`, failed > 0);
 }
 
@@ -744,6 +871,204 @@ async function showAddDevice(chatId) {
   await done;
   clearInterval(tick);
 }
+
+// ------------------------------------------------------------------ photo viewer
+let viewerList = [];   // image message ids, in chat order
+let viewerIdx = 0;
+
+function openViewer(id) {
+  viewerList = [...$("#messages").querySelectorAll("img.thumb")].map((i) => i.dataset.id);
+  viewerIdx = Math.max(0, viewerList.indexOf(id));
+  $("#viewer").hidden = false;
+  showViewer();
+}
+
+function closeViewer() {
+  $("#viewer").hidden = true;
+  $("#viewerImg").removeAttribute("src");
+}
+
+function refreshViewer(goneId) {
+  const cur = viewerList[viewerIdx];
+  viewerList = [...$("#messages").querySelectorAll("img.thumb")].map((i) => i.dataset.id);
+  if (!viewerList.length) return closeViewer();
+  if (cur !== goneId) viewerIdx = Math.max(0, viewerList.indexOf(cur));
+  viewerIdx = Math.min(viewerIdx, viewerList.length - 1);
+  showViewer();
+}
+
+function showViewer() {
+  const id = viewerList[viewerIdx];
+  const m = msgData.get(id);
+  if (!m) return closeViewer();
+  const img = $("#viewerImg");
+  img.removeAttribute("src");
+  img.alt = m.file_name;
+  urlFor(m.storage_path).then((u) => { if (viewerList[viewerIdx] === id) img.src = u; }).catch(() => {});
+  $("#viewerName").textContent = m.file_name;
+  $("#viewerCount").textContent = viewerList.length > 1 ? `${viewerIdx + 1} / ${viewerList.length}` : "";
+  const dl = $("#viewerDl");
+  dl.removeAttribute("href");
+  urlFor(m.storage_path, m.file_name).then((u) => { if (viewerList[viewerIdx] === id) dl.href = u; }).catch(() => {});
+  $("#viewerPrev").hidden = viewerIdx === 0;
+  $("#viewerNext").hidden = viewerIdx >= viewerList.length - 1;
+  // warm up the neighbours so swiping is instant
+  for (const n of [viewerIdx - 1, viewerIdx + 1]) {
+    const nm = msgData.get(viewerList[n]);
+    if (nm) urlFor(nm.storage_path).then((u) => { new Image().src = u; }).catch(() => {});
+  }
+}
+
+function stepViewer(d) {
+  const i = viewerIdx + d;
+  if (i < 0 || i >= viewerList.length) return;
+  viewerIdx = i;
+  showViewer();
+}
+
+$("#viewerPrev").onclick = (e) => { e.stopPropagation(); stepViewer(-1); };
+$("#viewerNext").onclick = (e) => { e.stopPropagation(); stepViewer(1); };
+$("#viewerClose").onclick = closeViewer;
+$("#viewer").addEventListener("click", (e) => { if (e.target.id === "viewer" || e.target.id === "viewerStage") closeViewer(); });
+let touchX = null, touchY = null;
+$("#viewer").addEventListener("touchstart", (e) => {
+  if (e.touches.length !== 1) { touchX = null; return; }
+  touchX = e.touches[0].clientX; touchY = e.touches[0].clientY;
+}, { passive: true });
+$("#viewer").addEventListener("touchend", (e) => {
+  if (touchX == null) return;
+  const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY;
+  touchX = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) stepViewer(dx < 0 ? 1 : -1);
+  else if (dy > 90 && Math.abs(dy) > Math.abs(dx)) closeViewer();   // swipe down closes
+});
+
+document.addEventListener("keydown", (e) => {
+  if ($("#modal").open) return;
+  if (!$("#viewer").hidden) {
+    if (e.key === "Escape") closeViewer();
+    else if (e.key === "ArrowLeft") stepViewer(-1);
+    else if (e.key === "ArrowRight") stepViewer(1);
+    else return;
+    e.preventDefault();
+  } else if (selecting && e.key === "Escape") {
+    exitSelect();
+  }
+});
+
+// ------------------------------------------------------------------ select messages
+function enterSelect(id) {
+  if (!currentId) return;
+  selecting = true;
+  document.body.classList.add("selecting");
+  if (id) selected.add(id);
+  updateSelection();
+}
+
+function exitSelect() {
+  selecting = false;
+  selected.clear();
+  document.body.classList.remove("selecting");
+  updateSelection();
+}
+
+function toggleSelected(id) {
+  if (!selected.delete(id)) selected.add(id);
+  updateSelection();
+}
+
+const selectedRows = () => [...selected].map((id) => msgData.get(id)).filter(Boolean)
+  .sort((a, b) => ms(a.created_at) - ms(b.created_at));
+const canDelete = (m) => m.sender_id === me?.id || isOwner(chats.get(currentId));
+
+function updateSelection() {
+  for (const [id, node] of msgEls) node.classList.toggle("selected", selected.has(id));
+  const rows = selectedRows();
+  $("#selCount").textContent = `${rows.length} selected`;
+  $("#selAll").textContent = rows.length && rows.length === msgEls.size ? "None" : "All";
+  $("#selCopy").disabled = !rows.some((m) => m.kind === "text");
+  $("#selDownload").disabled = !rows.length;
+  $("#selDelete").disabled = !rows.some(canDelete);
+}
+
+// while selecting, a tap on a message selects it instead of opening links/images
+$("#messages").addEventListener("click", (e) => {
+  if (!selecting) return;
+  const node = e.target.closest(".msg");
+  if (!node) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (Date.now() - longPressAt < 700) return;   // the release of the long press itself
+  toggleSelected(node.dataset.id);
+}, true);
+
+// long press on a phone starts selecting
+let pressTimer, pressStart, longPressAt = 0;
+$("#messages").addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch" || selecting) return;
+  const node = e.target.closest(".msg");
+  if (!node) return;
+  pressStart = [e.clientX, e.clientY];
+  pressTimer = setTimeout(() => {
+    longPressAt = Date.now();
+    navigator.vibrate?.(15);
+    window.getSelection()?.removeAllRanges();
+    enterSelect(node.dataset.id);
+  }, 500);
+});
+const cancelPress = () => clearTimeout(pressTimer);
+$("#messages").addEventListener("pointerup", cancelPress);
+$("#messages").addEventListener("pointercancel", cancelPress);
+$("#messages").addEventListener("pointermove", (e) => {
+  if (pressStart && Math.hypot(e.clientX - pressStart[0], e.clientY - pressStart[1]) > 10) cancelPress();
+});
+$("#messages").addEventListener("contextmenu", (e) => { if (Date.now() - longPressAt < 1000 || selecting) e.preventDefault(); });
+
+$("#selCancel").onclick = exitSelect;
+$("#selAll").onclick = () => {
+  if (selected.size === msgEls.size) selected.clear();
+  else for (const id of msgEls.keys()) selected.add(id);
+  updateSelection();
+};
+$("#selCopy").onclick = () => {
+  const texts = selectedRows().filter((m) => m.kind === "text").map((m) => m.body);
+  if (texts.length) copyText(texts.join("\n\n"));
+};
+$("#selDownload").onclick = async () => {
+  const rows = selectedRows();
+  if (!rows.length) return;
+  try {
+    if (rows.length === 1 && rows[0].kind === "file") {
+      const a = el("a", { href: await urlFor(rows[0].storage_path, rows[0].file_name), rel: "noopener" });
+      document.body.append(a);
+      a.click();
+      a.remove();
+    } else {
+      await downloadZip(currentId, rows);
+    }
+    exitSelect();
+  } catch (e) { fail(e); }
+};
+$("#selDelete").onclick = async () => {
+  const rows = selectedRows();
+  const ok = rows.filter(canDelete);
+  if (!ok.length) return;
+  const skipped = rows.length - ok.length;
+  const r = await modal({
+    title: `Delete ${ok.length} message${ok.length > 1 ? "s" : ""}?`,
+    body: `They are removed for every device.${skipped ? ` ${skipped} message${skipped > 1 ? "s were" : " was"} sent by someone else and will stay.` : ""}`,
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Delete", value: "ok", danger: true }],
+  });
+  if (r.value !== "ok") return;
+  try {
+    check(await sb.from("messages").delete().in("id", ok.map((m) => m.id)));
+    ok.forEach((m) => removeMessage(m.id));
+    const paths = ok.filter((m) => m.kind === "file").map((m) => m.storage_path);
+    if (paths.length) await sb.storage.from(BUCKET).remove(paths);
+    exitSelect();
+    toast("Deleted");
+  } catch (e) { fail(e); }
+};
 
 // ------------------------------------------------------------------ sending
 const ta = $("#textInput");

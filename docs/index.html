@@ -7,9 +7,10 @@
   <meta name="description" content="Throw text and files between your devices. Chats vanish after 24 hours.">
   <meta name="theme-color" content="#5B5BF0">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="icon" href="icon-192.png">
-  <link rel="apple-touch-icon" href="icon-192.png">
-  <link rel="stylesheet" href="style.css?v=3">
+  <link rel="icon" href="favicon-64.png?v=2" sizes="64x64">
+  <link rel="icon" href="icon-192.png?v=2" sizes="192x192">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png?v=2">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
   <div id="loading" class="fill center"><div class="logo">temp</div></div>
@@ -18,7 +19,7 @@
   <section id="landing" class="fill center" hidden>
     <div class="card landing">
       <div class="logo">temp</div>
-      <p class="tag">Throw text, images and files between your devices.<br>Every chat disappears after 24 hours.</p>
+      <p class="tag">Throw text, images and files between your devices.<br>Every chat disappears after a few hours.</p>
       <button id="googleBtn" class="primary big">
         <svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>
         Sign in with Google
@@ -83,12 +84,38 @@
             <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 12l16-8-6 16-2.5-6.5z" fill="currentColor"/></svg>
           </button>
         </form>
+        <div id="selectBar">
+          <button id="selCancel" class="ghost small" type="button">Cancel</button>
+          <span id="selCount">0 selected</span>
+          <button id="selAll" class="ghost small" type="button">All</button>
+          <button id="selCopy" class="small" type="button">Copy</button>
+          <button id="selDownload" class="small" type="button">Download</button>
+          <button id="selDelete" class="small danger" type="button">Delete</button>
+        </div>
       </div>
     </main>
   </section>
 
+  <div id="viewer" hidden>
+    <div class="viewer-top">
+      <span id="viewerCount"></span>
+      <span id="viewerName"></span>
+      <a id="viewerDl" class="btn small" rel="noopener">Download</a>
+      <button id="viewerClose" class="ghost icon" type="button" aria-label="Close">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div id="viewerStage"><img id="viewerImg" alt=""></div>
+    <button id="viewerPrev" class="viewer-nav prev" type="button" aria-label="Previous">
+      <svg viewBox="0 0 24 24" width="26" height="26"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="viewerNext" class="viewer-nav next" type="button" aria-label="Next">
+      <svg viewBox="0 0 24 24" width="26" height="26"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+
   <dialog id="modal"><form method="dialog" id="modalForm"></form></dialog>
   <div id="toast" role="status"></div>
-  <script type="module" src="app.js?v=3"></script>
+  <script type="module" src="app.js?v=4"></script>
 </body>
 </html>

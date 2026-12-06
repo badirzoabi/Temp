@@ -1,7 +1,7 @@
 {
   "name": "Temp",
   "short_name": "Temp",
-  "description": "Throw text and files between your devices. Chats vanish after 24 hours.",
+  "description": "Throw text and files between your devices. Chats vanish after a few hours.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
