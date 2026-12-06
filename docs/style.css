@@ -255,3 +255,15 @@ dialog menu { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8p
   .msg { max-width: 92%; }
   .side-head { padding-top: max(14px, env(safe-area-inset-top)); }
 }
+
+/* ---------- chat list ⋯ menu, stacked action menus */
+#chatList li { display: flex; align-items: center; gap: 6px; }
+.chat-text { flex: 1; min-width: 0; }
+.chat-more { color: var(--muted); padding: 5px; flex: none; }
+@media (hover: hover) {
+  #chatList li .chat-more { opacity: 0; }
+  #chatList li:hover .chat-more, #chatList li.active .chat-more, .chat-more:focus-visible { opacity: 1; }
+}
+dialog menu.stacked { flex-direction: column; align-items: stretch; }
+dialog menu.stacked button { justify-content: flex-start; padding: 11px 14px; }
+dialog menu.stacked button[value="cancel"] { justify-content: center; background: transparent; border-color: transparent; color: var(--muted); }

@@ -135,7 +135,7 @@ const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
 
 // ------------------------------------------------------------------ modal
 /** Show a dialog. `buttons`: [{label, value, primary, danger}]. Resolves to {value, input}. */
-function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", primary: true }], onOpen }) {
+function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", primary: true }], onOpen, stacked = false }) {
   const dlg = $("#modal"), form = $("#modalForm");
   form.replaceChildren();
   if (title) form.append(el("h3", { textContent: title }));
@@ -146,7 +146,7 @@ function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", prim
     inp.className = "modal-input";
     form.append(inp);
   }
-  const menu = el("menu");
+  const menu = el("menu", { className: stacked ? "stacked" : "" });
   for (const b of buttons) {
     const btn = el("button", { textContent: b.label, value: b.value });
     if (b.primary) btn.className = "primary";
@@ -374,9 +374,14 @@ function renderChatList() {
     const sub = isOwner(c)
       ? `${timeLeft(c)}${devices ? ` · ${devices} extra device${devices > 1 ? "s" : ""}` : ""}`
       : `${timeLeft(c)} · shared by ${c.owner_name || "someone"}`;
+    const more = el("button", { className: "ghost icon chat-more", type: "button", title: "Options: code, download, rename…", ariaLabel: "Chat options" });
+    more.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg>';
+    more.onclick = (e) => { e.stopPropagation(); chatMenu(c.id); };
     const li = el("li", { className: c.id === currentId ? "active" : "" },
-      el("div", { className: "chat-name", textContent: c.name }),
-      el("div", { className: "chat-sub", textContent: sub }));
+      el("div", { className: "chat-text" },
+        el("div", { className: "chat-name", textContent: c.name }),
+        el("div", { className: "chat-sub", textContent: sub })),
+      more);
     if (ms(c.expires_at) - Date.now() < 3600e3) li.classList.add("soon");
     li.onclick = () => openChat(c.id);
     list.append(li);
@@ -560,65 +565,125 @@ async function deleteMessage(m) {
   } catch (e) { fail(e); }
 }
 
-// ---- chat options (owner: rename/extend/devices/delete; guest: leave)
+// ---- chat menu (from the chat header or the ⋯ next to each chat in the list)
 $("#addDeviceBtn").onclick = () => showAddDevice(currentId);
+$("#moreBtn").onclick = () => chatMenu(currentId);
 
-$("#moreBtn").onclick = async () => {
-  const c = chats.get(currentId);
+async function chatMenu(id) {
+  const c = chats.get(id);
   if (!c) return;
-  if (!isOwner(c)) {
-    const r = await modal({
-      title: c.name,
-      body: `Shared with you by ${c.owner_name || "someone"} · ${timeLeft(c)}.`,
-      buttons: [{ label: "Close", value: "cancel" }, { label: "Leave chat", value: "leave", danger: true }],
-    });
-    if (r.value === "leave") {
-      try {
-        check(await sb.from("chat_guests").delete().eq("chat_id", c.id).eq("user_id", me.id));
-        closeChat();
-        await loadChats();
-      } catch (e) { fail(e); }
-    }
-    return;
-  }
+  const owner = isOwner(c);
+  const buttons = owner
+    ? [
+      ...(isLive(c) ? [{ label: "Add device (get a code)", value: "code", primary: true }] : []),
+      { label: "Download as .zip", value: "zip" },
+      { label: "Rename", value: "rename" },
+      { label: "Reset to 24 hours", value: "extend" },
+      { label: `Devices with access (${guestsOf(c).length})`, value: "devices" },
+      { label: "Delete chat", value: "delete", danger: true },
+    ]
+    : [
+      { label: "Download as .zip", value: "zip", primary: true },
+      { label: "Leave chat", value: "leave", danger: true },
+    ];
   const r = await modal({
     title: c.name,
-    body: `Created ${fmtTime(ms(c.created_at))} · ${timeLeft(c)}`,
-    buttons: [
-      { label: "Rename", value: "rename" },
-      { label: "Reset to 24h", value: "extend" },
-      { label: `Devices (${guestsOf(c).length})`, value: "devices" },
-      { label: "Delete chat", value: "delete", danger: true },
-    ],
+    body: owner ? `Created ${fmtTime(ms(c.created_at))} · ${timeLeft(c)}` : `Shared with you by ${c.owner_name || "someone"} · ${timeLeft(c)}`,
+    buttons: [...buttons, { label: "Close", value: "cancel" }],
+    stacked: true,
   });
   try {
-    if (r.value === "rename") {
+    if (r.value === "code") {
+      await showAddDevice(id);
+    } else if (r.value === "zip") {
+      await downloadZip(id);
+    } else if (r.value === "leave") {
+      check(await sb.from("chat_guests").delete().eq("chat_id", id).eq("user_id", me.id));
+      if (currentId === id) closeChat();
+      await loadChats();
+      toast("You left the chat");
+    } else if (r.value === "rename") {
       const n = await modal({
         title: "Rename chat", input: { value: c.name, maxLength: 60 },
         buttons: [{ label: "Cancel", value: "cancel" }, { label: "Save", value: "ok", primary: true }],
       });
-      if (n.value === "ok" && n.input) { check(await sb.from("chats").update({ name: n.input }).eq("id", c.id)); await loadChats(); }
+      if (n.value === "ok" && n.input) { check(await sb.from("chats").update({ name: n.input }).eq("id", id)); await loadChats(); }
     } else if (r.value === "extend") {
-      check(await sb.from("chats").update({ expires_at: new Date(Date.now() + H24).toISOString() }).eq("id", c.id));
+      check(await sb.from("chats").update({ expires_at: new Date(Date.now() + H24).toISOString() }).eq("id", id));
       await loadChats();
       toast("The chat now lasts another 24 hours");
     } else if (r.value === "devices") {
-      await showDevices(c.id);
+      await showDevices(id);
     } else if (r.value === "delete") {
       const ok = await modal({
-        title: "Delete this chat?", body: "All messages and files are removed for every device.",
+        title: "Delete this chat?", body: "All messages and files are removed for every device. Tip: download it as .zip first if you want to keep a copy.",
         buttons: [{ label: "Cancel", value: "cancel" }, { label: "Delete", value: "ok", danger: true }],
       });
       if (ok.value === "ok") {
-        closeChat();
-        check(await sb.from("chats").delete().eq("id", c.id));
+        if (currentId === id) closeChat();
+        check(await sb.from("chats").delete().eq("id", id));
         await cleanupTrash();
         await loadChats();
         toast("Chat deleted");
       }
     }
   } catch (e) { fail(e); }
-};
+}
+
+// ---- export a chat: chat.txt + images/ + videos/ + files/
+const zipSafe = (n) => (n || "file").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 150) || "file";
+
+async function downloadZip(id) {
+  const c = chats.get(id);
+  toast("Preparing the .zip…");
+  const [{ default: JSZip }, msgs] = await Promise.all([
+    import("https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm"),
+    sb.from("messages").select("*").eq("chat_id", id).order("created_at").then(check),
+  ]);
+  if (!msgs.length) return toast("This chat is empty");
+  const zip = new JSZip();
+  const used = new Set();
+  const unique = (dir, name) => {
+    const dot = name.lastIndexOf(".");
+    let n = name;
+    for (let i = 2; used.has((dir + n).toLowerCase()); i++) n = dot > 0 ? `${name.slice(0, dot)} (${i})${name.slice(dot)}` : `${name} (${i})`;
+    used.add((dir + n).toLowerCase());
+    return dir + n;
+  };
+  const total = msgs.filter((m) => m.kind === "file").length;
+  let done = 0, failed = 0;
+  const lines = [c.name, `Exported from Temp on ${new Date().toLocaleString()}`, "=".repeat(40), ""];
+  for (const m of msgs) {
+    const head = `[${new Date(m.created_at).toLocaleString()}] ${m.sender_label || "?"}`;
+    if (m.kind === "text") {
+      lines.push(`${head}:`, m.body, "");
+      continue;
+    }
+    const type = m.content_type || "";
+    const dir = type.startsWith("image/") ? "images/" : type.startsWith("video/") ? "videos/" : "files/";
+    const path = unique(dir, zipSafe(m.file_name));
+    try {
+      const res = await fetch(await urlFor(m.storage_path));
+      if (!res.ok) throw new Error(res.status);
+      zip.file(path, await res.blob(), { binary: true });
+      lines.push(`${head}: [${path}] (${human(m.file_size || 0)})`, "");
+    } catch {
+      failed++;
+      lines.push(`${head}: ${m.file_name} (could not be downloaded)`, "");
+    }
+    toast(`Preparing the .zip… ${++done}/${total} files`);
+  }
+  zip.file("chat.txt", lines.join("\r\n"), { compression: "DEFLATE" });
+  // images/videos are already compressed, so files are stored as-is (fast)
+  const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+  const stamp = new Date().toISOString().slice(0, 16).replace("T", " ").replace(":", "-");
+  const a = el("a", { href: URL.createObjectURL(blob), download: `${zipSafe(c.name)} ${stamp}.zip` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
+  toast(failed ? `Downloaded, but ${failed} file(s) were missing` : `Downloaded ${human(blob.size)}`, failed > 0);
+}
 
 async function showDevices(chatId) {
   const guests = [...guestsOf(chats.get(chatId))].sort((a, b) => ms(a.joined_at) - ms(b.joined_at));
