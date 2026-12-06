@@ -46,6 +46,8 @@ const selected = new Set();
 const urlCache = new Map();
 let redeeming = false;
 let openWhenReady = null;
+const lastMsg = new Map();        // chat id -> newest message (for the list preview)
+let chatQuery = "";
 
 // ------------------------------------------------------------------ helpers
 function deviceName() {
@@ -68,6 +70,55 @@ const ms = (t, fallback = Date.now()) => (t ? Date.parse(t) : fallback);
 const isOwner = (c) => c && c.owner_id === me?.id;
 const isLive = (c) => ms(c.expires_at) > Date.now();
 const guestsOf = (c) => c?.chat_guests || [];
+
+/** "19h 27m" (or "12m") until the chat disappears. */
+function leftShort(c) {
+  const d = ms(c.expires_at) - Date.now();
+  if (d <= 0) return "";
+  const h = Math.floor(d / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
+  return h ? `${h}h ${m}m` : `${Math.max(m, 1)}m`;
+}
+
+const CLOCK = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+/** Yellow "⏱ 19h 27m left" pill; red in the last hour. */
+function timePill(c, prefix = "", suffix = " left") {
+  const left = ms(c.expires_at) - Date.now();
+  const p = el("span", { className: "pill" + (left < 3600e3 ? " soon" : "") });
+  p.innerHTML = CLOCK;
+  p.append(left > 0 ? `${prefix}${leftShort(c)}${suffix}` : "Expired");
+  return p;
+}
+
+const AVATAR_COLORS = ["#3a3ae0", "#5b5bf0", "#0e9f6e", "#d9480f", "#c2255c", "#1c7ed6", "#7048e8", "#0b7285"];
+function initials(name) {
+  const w = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  const chars = (x) => [...x];
+  return (w.length > 1 ? chars(w[0])[0] + chars(w[1])[0] : chars(w[0] || "?").slice(0, 2).join("")).toUpperCase();
+}
+function avatarColor(id) {
+  let h = 0;
+  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+
+/** "10:52 PM" today, "Mon" this week, else a short date. */
+function listTime(t) {
+  const d = new Date(t), now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (now - d < 6 * H24) return d.toLocaleDateString([], { weekday: "short" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+}
+
+function previewOf(m) {
+  if (!m) return "No messages yet";
+  const who = m.sender_id === me?.id ? "You" : (m.sender_label || "?").split(" · ")[0];
+  let what;
+  if (m.kind === "text") what = (m.body || "").replace(/\s+/g, " ").slice(0, 120);
+  else if ((m.content_type || "").startsWith("image/")) what = "📷 Photo";
+  else if ((m.content_type || "").startsWith("video/")) what = "🎬 Video";
+  else what = `📎 ${m.file_name}`;
+  return `${who}: ${what}`;
+}
 
 function timeLeft(c) {
   const d = ms(c.expires_at) - Date.now();
@@ -336,12 +387,37 @@ async function loadChats() {
   if (error) return fail(error);
   chats = new Map(data.map((c) => [c.id, c]));
   chatsChanged();
+  loadPreviews();
+}
+
+/** Newest message of every live chat, for the list. */
+async function loadPreviews() {
+  const live = liveChats();
+  const rows = await Promise.all(live.map((c) => sb.from("messages")
+    .select("id, chat_id, sender_id, sender_label, kind, body, file_name, content_type, created_at")
+    .eq("chat_id", c.id).order("created_at", { ascending: false }).limit(1)
+    .then(({ data }) => data?.[0])));
+  lastMsg.clear();
+  rows.forEach((m) => m && lastMsg.set(m.chat_id, m));
+  renderChatList();
+}
+let previewTimer;
+const previewsSoon = () => { clearTimeout(previewTimer); previewTimer = setTimeout(loadPreviews, 400); };
+
+function notePreview(m) {
+  if (!m?.chat_id || !chats.has(m.chat_id)) return;
+  const cur = lastMsg.get(m.chat_id);
+  if (cur && ms(cur.created_at) >= ms(m.created_at)) return;
+  lastMsg.set(m.chat_id, m);
+  renderChatList();
 }
 
 function subscribeChats() {
   chatsChannel = sb.channel(`chats-${me.id}`)
     .on("postgres_changes", { event: "*", schema: "public", table: "chats" }, reloadSoon)
     .on("postgres_changes", { event: "*", schema: "public", table: "chat_guests" }, reloadSoon)
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, (p) => notePreview(p.new))
+    .on("postgres_changes", { event: "DELETE", schema: "public", table: "messages" }, previewsSoon)
     .subscribe((status) => { if (status === "SUBSCRIBED" && chatsLoaded) reloadSoon(); });
   loadChats();
   if (!isAnon()) cleanupTrash();
@@ -372,29 +448,41 @@ function chatsChanged() {
   checkAutoDownloads();
 }
 
-const liveChats = () => [...chats.values()].filter(isLive).sort((a, b) => ms(b.created_at) - ms(a.created_at));
+const activity = (c) => Math.max(ms(c.created_at), lastMsg.has(c.id) ? ms(lastMsg.get(c.id).created_at) : 0);
+const liveChats = () => [...chats.values()].filter(isLive).sort((a, b) => activity(b) - activity(a));
 
 function renderChatList() {
   const list = $("#chatList");
   list.replaceChildren();
-  const live = liveChats();
-  $("#emptyChats").hidden = live.length > 0;
+  const all = liveChats();
+  const q = chatQuery.trim().toLowerCase();
+  const live = q ? all.filter((c) => c.name.toLowerCase().includes(q) || previewOf(lastMsg.get(c.id)).toLowerCase().includes(q)) : all;
+  $("#emptyChats").hidden = all.length > 0;
+  $("#listLabel").hidden = !all.length;
+  $("#listLabel").textContent = q ? (live.length ? "Results" : "No chats match") : "Active chats";
+  $("#searchBox").hidden = all.length < 2 && !q;
   if (isAnon()) $("#emptyChats").innerHTML = "No chats on this device.<br>Use <b>Enter code</b> to open one.";
   for (const c of live) {
-    const devices = guestsOf(c).length;
-    const sub = isOwner(c)
-      ? `${timeLeft(c)}${devices ? ` · ${devices} extra device${devices > 1 ? "s" : ""}` : ""}`
-      : `${timeLeft(c)} · shared by ${c.owner_name || "someone"}`;
+    const last = lastMsg.get(c.id);
     const auto = isAuto(c.id) ? el("span", { className: "auto-badge", title: "Auto download is on for this device", textContent: "⤓" }) : null;
     const more = el("button", { className: "ghost icon chat-more", type: "button", title: "Options: code, download, rename…", ariaLabel: "Chat options" });
     more.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><circle cx="5" cy="12" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="19" cy="12" r="2" fill="currentColor"/></svg>';
     more.onclick = (e) => { e.stopPropagation(); chatMenu(c.id); };
+    const av = el("div", { className: "chat-avatar", textContent: initials(c.name) });
+    av.style.background = avatarColor(c.id);
+    const preview = el("div", { className: "chat-preview", textContent: previewOf(last), dir: "auto" });
+    if (!last) preview.classList.add("empty");
     const li = el("li", { className: c.id === currentId ? "active" : "" },
+      av,
       el("div", { className: "chat-text" },
-        el("div", { className: "chat-name", textContent: c.name }),
-        el("div", { className: "chat-sub", textContent: sub })),
-      auto, more);
-    if (ms(c.expires_at) - Date.now() < 3600e3) li.classList.add("soon");
+        el("div", { className: "chat-top" },
+          el("div", { className: "chat-name", textContent: c.name, dir: "auto" }),
+          el("span", { className: "chat-time", textContent: listTime(last ? last.created_at : c.created_at) })),
+        preview,
+        el("div", { className: "chat-bottom" }, timePill(c),
+          isOwner(c) ? null : el("span", { className: "chat-owner", textContent: `from ${c.owner_name || "someone"}` }),
+          auto)),
+      more);
     li.onclick = () => openChat(c.id);
     list.append(li);
   }
@@ -556,6 +644,7 @@ function addMessage(m, bulk = false) {
   box.insertBefore(node, before);
   msgEls.set(m.id, node);
   msgData.set(m.id, m);
+  notePreview(m);
   if (!bulk && (nearBottom || m.sender_id === me.id)) scrollToBottom();
 }
 
@@ -564,6 +653,7 @@ function removeMessage(id) {
   msgEls.delete(id);
   msgData.delete(id);
   if (selected.delete(id)) updateSelection();
+  previewsSoon();
   if (!$("#viewer").hidden && viewerList.includes(id)) refreshViewer(id);
 }
 
@@ -591,8 +681,11 @@ function renderChatHeader() {
   if (!c) return;
   $("#chatName").textContent = c.name;
   const t = $("#chatTimer");
-  t.textContent = isOwner(c) ? timeLeft(c) : `${timeLeft(c)} · shared by ${c.owner_name || "someone"}`;
-  t.classList.toggle("soon", ms(c.expires_at) - Date.now() < 3600e3);
+  const n = guestsOf(c).length + 1;   // + the owner's own account
+  const by = isOwner(c) ? "you" : c.owner_name || "someone";
+  t.replaceChildren(timePill(c, "Disappears in ", ""),
+    el("span", { className: "head-meta" }, "Shared by ", el("b", { textContent: by }),
+      isOwner(c) ? ` · ${n} device${n > 1 ? "s" : ""}` : ""));
   document.body.classList.toggle("owner", isOwner(c));
   const expired = !isLive(c);
   $("#textInput").disabled = expired;
@@ -1229,3 +1322,10 @@ async function handleSharedContent() {
   if (text) await sendText(target, text);
   if (files.length) await sendFiles(files, target);
 }
+
+// ------------------------------------------------------------------ search chats
+$("#searchInput").addEventListener("input", (e) => { chatQuery = e.target.value; renderChatList(); });
+$("#searchInput").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { e.target.value = ""; chatQuery = ""; renderChatList(); }
+  if (e.key === "Enter") $("#chatList li")?.click();
+});

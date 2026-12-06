@@ -332,3 +332,44 @@ body.selecting .msg.selected .tick::after {
 body.selecting .msg.selected .bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
 body.selecting .actions { display: none; }
 body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
+
+/* ---------- chat list v2: search, avatars, previews, time pills */
+:root { --pill-bg: #fbf0c8; --pill-text: #6b5300; --pill-soon-bg: #fde2e1; --pill-soon-text: #b42318; }
+@media (prefers-color-scheme: dark) {
+  :root { --pill-bg: #3a3214; --pill-text: #f2d374; --pill-soon-bg: #42191a; --pill-soon-text: #ff8f8a; }
+}
+.search {
+  display: flex; align-items: center; gap: 8px; margin: 2px 16px 6px; padding: 0 12px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 12px; color: var(--muted);
+}
+.search:focus-within { border-color: var(--accent); }
+.search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 10px 0; }
+.search input::-webkit-search-cancel-button { cursor: pointer; }
+.list-label { font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); padding: 12px 20px 6px; }
+
+#chatList li { gap: 12px; padding: 10px 10px 10px 12px; align-items: center; }
+.chat-avatar {
+  width: 48px; height: 48px; border-radius: 14px; flex: none; display: grid; place-items: center;
+  color: #fff; font-weight: 700; font-size: 17px; letter-spacing: .5px; user-select: none;
+}
+.chat-top { display: flex; align-items: baseline; gap: 8px; }
+.chat-top .chat-name { flex: 1; min-width: 0; font-size: 15.5px; }
+.chat-time { flex: none; font-size: 12px; color: var(--muted); }
+.chat-preview { font-size: 13.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; text-align: start; }
+.chat-preview.empty { font-style: italic; opacity: .8; }
+.chat-bottom { display: flex; align-items: center; gap: 8px; margin-top: 5px; min-width: 0; }
+.chat-owner { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font-size: 12px; font-weight: 600; line-height: 1; padding: 4px 9px; border-radius: 999px;
+  background: var(--pill-bg); color: var(--pill-text); white-space: nowrap;
+}
+.pill.soon { background: var(--pill-soon-bg); color: var(--pill-soon-text); }
+
+/* chat header: "⏱ Disappears in 19h 27m   Shared by Badir · 2 devices" */
+#chatTimer { display: flex; align-items: center; gap: 10px; margin-top: 3px; min-width: 0; }
+#chatTimer .pill { font-size: 12.5px; padding: 4px 10px; }
+.head-meta { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.head-meta b { color: var(--text); font-weight: 600; }
+@media (max-width: 420px) { .head-meta { display: none; } }
