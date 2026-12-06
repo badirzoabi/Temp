@@ -559,3 +559,5 @@ body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
 }
 .d-view:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .d-file { gap: 8px; }
+.modal-input.code-input { text-align: center; font: 600 22px ui-monospace, Consolas, monospace; letter-spacing: 3px; text-transform: uppercase; }
+.modal-input.code-input::placeholder { letter-spacing: 3px; }

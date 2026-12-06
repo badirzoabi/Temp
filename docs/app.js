@@ -331,10 +331,17 @@ $("#codeForm").onsubmit = async (e) => {
     btn.disabled = false;
   }
 };
-$("#codeInput").addEventListener("input", (e) => {
-  const c = normalizeCode(e.target.value).slice(0, 8);
-  e.target.value = c.length > 4 ? prettyCode(c) : c;
-});
+/** Capital letters, and the dash added after 4 characters, while typing or pasting. */
+function codeField(inp) {
+  inp.autocapitalize = "characters";
+  inp.autocomplete = "off";
+  inp.spellcheck = false;
+  inp.addEventListener("input", () => {
+    const c = normalizeCode(inp.value).slice(0, 8);
+    inp.value = c.length > 4 ? prettyCode(c) : c;
+  });
+}
+codeField($("#codeInput"));
 
 $("#joinBtn").onclick = async () => {
   const r = await modal({
@@ -342,6 +349,7 @@ $("#joinBtn").onclick = async () => {
     body: "Codes are made on a signed-in device with Add device.",
     input: { placeholder: "ABCD-2345", maxLength: 9 },
     buttons: [{ label: "Cancel", value: "cancel" }, { label: "Open chat", value: "ok", primary: true }],
+    onOpen: (form) => { const inp = form.querySelector(".modal-input"); inp.classList.add("code-input"); codeField(inp); },
   });
   if (r.value !== "ok" || !r.input) return;
   try {
