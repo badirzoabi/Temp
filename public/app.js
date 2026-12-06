@@ -1,0 +1,805 @@
+// Temp - 24-hour chats for moving text and files between your devices.
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect,
+  signInAnonymously, signOut, deleteUser, connectAuthEmulator,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+import {
+  getFirestore, connectFirestoreEmulator, collection, doc, query, where, orderBy, onSnapshot,
+  addDoc, setDoc, updateDoc, deleteDoc, serverTimestamp, Timestamp, deleteField, arrayRemove,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+import {
+  getStorage, connectStorageEmulator, ref as storageRef, uploadBytesResumable, getDownloadURL, deleteObject,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-storage.js";
+import {
+  getFunctions, connectFunctionsEmulator, httpsCallable,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-functions.js";
+
+const H24 = 24 * 3600e3;
+const CODE_TTL = 10 * 60e3;
+const MAX_FILE = 100 * 1024 * 1024;   // keep in sync with storage.rules
+const MAX_TEXT = 50000;               // keep in sync with firestore.rules
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
+
+// ------------------------------------------------------------------ setup
+const $ = (s) => document.querySelector(s);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+};
+
+let cfg;
+try {
+  cfg = await (await fetch("/__/firebase/init.json")).json();
+} catch {
+  document.body.textContent = "Temp must be served by Firebase Hosting (or `firebase emulators:start`).";
+  throw new Error("no firebase config");
+}
+const fb = initializeApp(cfg);
+const auth = getAuth(fb);
+const db = getFirestore(fb);
+const storage = getStorage(fb);
+const fns = getFunctions(fb);
+if (["localhost", "127.0.0.1"].includes(location.hostname)) {
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectStorageEmulator(storage, "127.0.0.1", 9199);
+  connectFunctionsEmulator(fns, "127.0.0.1", 5001);
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+// ------------------------------------------------------------------ state
+let me = null;
+let chats = new Map();            // id -> chat
+const sources = { own: new Map(), guest: new Map() };
+let chatSubs = [];
+let chatsLoaded = false;
+let currentId = null;
+let unsubMessages = null;
+const msgEls = new Map();
+const urlCache = new Map();
+let redeeming = false;
+let openWhenReady = null;         // chat id to open once it appears in the list
+
+// ------------------------------------------------------------------ helpers
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? "Android phone" : "Android tablet";
+  if (/Windows/.test(ua)) return "Windows PC";
+  if (/CrOS/.test(ua)) return "Chromebook";
+  if (/Macintosh|Mac OS/.test(ua)) return "Mac";
+  if (/Linux/.test(ua)) return "Linux PC";
+  return "Browser";
+}
+const firstName = () => (me?.displayName || "Me").split(" ")[0];
+const myLabel = () => (me.isAnonymous ? `Guest · ${deviceName()}` : `${firstName()} · ${deviceName()}`);
+const ms = (ts, fallback = Date.now()) => (ts?.toMillis ? ts.toMillis() : fallback);
+const isOwner = (c) => c && c.ownerUid === me?.uid;
+const isLive = (c) => ms(c.expiresAt, Date.now() + H24) > Date.now();
+
+function timeLeft(c) {
+  const d = ms(c.expiresAt, Date.now() + H24) - Date.now();
+  if (d <= 0) return "expired";
+  const h = Math.floor(d / 3600e3), m = Math.floor((d % 3600e3) / 60e3);
+  return h ? `${h}h ${m}m left` : `${Math.max(m, 1)}m left`;
+}
+
+function human(n) {
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${i ? n.toFixed(1) : n} ${u[i]}`;
+}
+
+function fmtTime(t) {
+  const d = new Date(t);
+  const today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (today ? "" : ` · ${d.toLocaleDateString()}`);
+}
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "show" + (isError ? " error" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = ""), 2800);
+}
+const fail = (e) => { console.error(e); toast(e?.message || String(e), true); };
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = el("textarea", { value: text });
+    document.body.append(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  toast("Copied");
+}
+
+function linkify(container, text) {
+  const re = /(https?:\/\/[^\s<]+[^\s<.,:;"')\]!?])/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    container.append(text.slice(last, m.index));
+    container.append(el("a", { href: m[0], target: "_blank", rel: "noopener noreferrer", textContent: m[0] }));
+    last = m.index + m[0].length;
+  }
+  container.append(text.slice(last));
+}
+
+function urlFor(path) {
+  if (!urlCache.has(path)) urlCache.set(path, getDownloadURL(storageRef(storage, path)));
+  return urlCache.get(path);
+}
+
+function normalizeCode(raw) {
+  return String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+const prettyCode = (c) => `${c.slice(0, 4)}-${c.slice(4)}`;
+
+// ------------------------------------------------------------------ modal
+/** Show a dialog. `buttons`: [{label, value, primary, danger}]. Resolves to {value, input}. */
+function modal({ title, body, input, buttons = [{ label: "OK", value: "ok", primary: true }], onOpen }) {
+  const dlg = $("#modal"), form = $("#modalForm");
+  form.replaceChildren();
+  if (title) form.append(el("h3", { textContent: title }));
+  if (body) form.append(typeof body === "string" ? el("p", { textContent: body }) : body);
+  let inp;
+  if (input) {
+    inp = el("input", { value: input.value || "", placeholder: input.placeholder || "", maxLength: input.maxLength || 80 });
+    inp.className = "modal-input";
+    form.append(inp);
+  }
+  const menu = el("menu");
+  for (const b of buttons) {
+    const btn = el("button", { textContent: b.label, value: b.value });
+    if (b.primary) btn.className = "primary";
+    if (b.danger) btn.className = "danger";
+    if (b.value === "cancel") btn.formNoValidate = true;
+    menu.append(btn);
+  }
+  form.append(menu);
+  return new Promise((resolve) => {
+    dlg.onclose = () => resolve({ value: dlg.returnValue, input: inp?.value.trim() });
+    dlg.returnValue = "cancel";
+    dlg.showModal();
+    if (inp) { inp.focus(); inp.select(); }
+    onOpen?.(form, dlg);
+  });
+}
+$("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") $("#modal").close("cancel"); });
+
+// ------------------------------------------------------------------ auth
+function applyUser(user) {
+  me = user;
+  stopSubscriptions();
+  $("#loading").hidden = true;
+  if (!user) {
+    closeChat();
+    $("#app").hidden = true;
+    $("#landing").hidden = false;
+    const code = new URLSearchParams(location.search).get("code");
+    if (code) $("#codeInput").value = code;
+    return;
+  }
+  $("#landing").hidden = true;
+  $("#app").hidden = false;
+  document.body.classList.toggle("guest", user.isAnonymous);
+  renderSideFoot();
+  subscribeChats();
+}
+onAuthStateChanged(auth, (user) => {
+  if (!redeeming) applyUser(user); // while a code is redeemed, the UI updates when it finishes
+});
+
+$("#googleBtn").onclick = async () => {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (e) {
+    if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+      await signInWithRedirect(auth, provider);
+    } else if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") {
+      $("#landingErr").textContent = e.message;
+    }
+  }
+};
+
+async function redeem(raw) {
+  const code = normalizeCode(raw);
+  if (code.length !== 8) throw new Error("A code has 8 characters, like ABCD-2345.");
+  let createdGuest = false;
+  if (!auth.currentUser) {
+    redeeming = true;
+    await signInAnonymously(auth);
+    createdGuest = true;
+  }
+  try {
+    const label = auth.currentUser.isAnonymous ? `Guest · ${deviceName()}` : `${(auth.currentUser.displayName || "Me").split(" ")[0]} · ${deviceName()}`;
+    const res = await httpsCallable(fns, "redeemCode")({ code, label });
+    return res.data;
+  } catch (e) {
+    if (createdGuest) await deleteUser(auth.currentUser).catch(() => signOut(auth));
+    throw e;
+  } finally {
+    if (redeeming) {
+      redeeming = false;
+      applyUser(auth.currentUser);
+    }
+  }
+}
+
+$("#codeForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = e.submitter || $("#codeForm button");
+  $("#landingErr").textContent = "";
+  btn.disabled = true;
+  try {
+    const { chatId } = await redeem($("#codeInput").value);
+    openWhenReady = chatId;
+    history.replaceState(null, "", "/");
+  } catch (err) {
+    $("#landingErr").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+$("#codeInput").addEventListener("input", (e) => {
+  const c = normalizeCode(e.target.value).slice(0, 8);
+  e.target.value = c.length > 4 ? prettyCode(c) : c;
+});
+
+$("#joinBtn").onclick = async () => {
+  const r = await modal({
+    title: "Enter a chat code",
+    body: "Codes are made on a signed-in device with Add device.",
+    input: { placeholder: "ABCD-2345", maxLength: 9 },
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Open chat", value: "ok", primary: true }],
+  });
+  if (r.value !== "ok" || !r.input) return;
+  try {
+    const { chatId } = await redeem(r.input);
+    openWhenReady = chatId;
+    if (chats.has(chatId)) openChat(chatId);
+  } catch (e) { fail(e); }
+};
+
+function renderSideFoot() {
+  const btn = $("#accountBtn");
+  if (me.isAnonymous) {
+    btn.textContent = "G";
+    $("#sideFoot").textContent = `Guest device (${deviceName()}). You only see chats opened with a code.`;
+  } else {
+    btn.replaceChildren();
+    if (me.photoURL) btn.append(el("img", { src: me.photoURL, alt: "", referrerPolicy: "no-referrer" }));
+    else btn.textContent = firstName()[0];
+    $("#sideFoot").textContent = "";
+  }
+}
+
+$("#accountBtn").onclick = async () => {
+  if (me.isAnonymous) {
+    const r = await modal({
+      title: "Guest device",
+      body: "This browser can open only the chats you unlocked with a code. Leaving removes this device from all of them.",
+      buttons: [{ label: "Close", value: "cancel" }, { label: "Leave & forget this device", value: "leave", danger: true }],
+    });
+    if (r.value === "leave") await leaveAsGuest();
+    return;
+  }
+  const body = el("div", {},
+    el("p", { textContent: `${me.displayName || ""} (${me.email})` }),
+    el("p", { className: "muted", textContent: "Tip: on your phone use “Add to Home screen” so Temp opens like an app. Then you can share files to Temp straight from other apps." }));
+  const r = await modal({
+    title: "Account", body,
+    buttons: [{ label: "Close", value: "cancel" }, { label: "Sign out", value: "out", danger: true }],
+  });
+  if (r.value === "out") { closeChat(); await signOut(auth); }
+};
+
+async function leaveAsGuest() {
+  try {
+    for (const c of chats.values()) {
+      if (!isOwner(c)) await leaveChat(c.id, true);
+    }
+    closeChat();
+    await deleteUser(auth.currentUser).catch(() => signOut(auth));
+  } catch (e) { fail(e); }
+}
+
+async function leaveChat(id, quiet = false) {
+  await updateDoc(doc(db, "chats", id), {
+    guestUids: arrayRemove(me.uid),
+    [`guests.${me.uid}`]: deleteField(),
+  });
+  if (!quiet) toast("You left the chat");
+}
+
+// ------------------------------------------------------------------ chat list
+function stopSubscriptions() {
+  chatSubs.forEach((u) => u());
+  chatSubs = [];
+  unsubMessages?.();
+  unsubMessages = null;
+  sources.own.clear();
+  sources.guest.clear();
+  chats = new Map();
+  chatsLoaded = false;
+  currentId = null;
+}
+
+function subscribeChats() {
+  const col = collection(db, "chats");
+  const qs = [["guest", query(col, where("guestUids", "array-contains", me.uid))]];
+  if (!me.isAnonymous) qs.push(["own", query(col, where("ownerUid", "==", me.uid))]);
+  let pending = qs.length;
+  for (const [key, q] of qs) {
+    let first = true;
+    chatSubs.push(onSnapshot(q, (snap) => {
+      sources[key] = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data({ serverTimestamps: "estimate" }) }]));
+      if (first) { first = false; pending--; }
+      if (pending === 0) chatsChanged();
+    }, fail));
+  }
+}
+
+function chatsChanged() {
+  chats = new Map([...sources.guest, ...sources.own]);
+  const firstLoad = !chatsLoaded;
+  chatsLoaded = true;
+  renderChatList();
+  if (currentId && !chats.has(currentId)) {
+    closeChat();
+    toast("That chat is no longer available");
+  } else if (currentId) {
+    renderChatHeader();
+  }
+  if (openWhenReady && chats.has(openWhenReady)) {
+    const id = openWhenReady;
+    openWhenReady = null;
+    openChat(id);
+  } else if (firstLoad && !currentId) {
+    const live = liveChats();
+    const last = localStorage.getItem("temp:lastChat");
+    const wide = matchMedia("(min-width: 760px)").matches;
+    if (last && chats.has(last) && (wide || me.isAnonymous)) openChat(last);
+    else if (me.isAnonymous && live.length === 1) openChat(live[0].id);
+  }
+  if (firstLoad) handleSharedContent();
+}
+
+const liveChats = () => [...chats.values()].filter(isLive).sort((a, b) => ms(b.createdAt) - ms(a.createdAt));
+
+function renderChatList() {
+  const list = $("#chatList");
+  list.replaceChildren();
+  const live = liveChats();
+  $("#emptyChats").hidden = live.length > 0;
+  if (me.isAnonymous) $("#emptyChats").innerHTML = "No chats on this device.<br>Use <b>Enter code</b> to open one.";
+  for (const c of live) {
+    const devices = (c.guestUids || []).length;
+    const sub = isOwner(c)
+      ? `${timeLeft(c)}${devices ? ` · ${devices} extra device${devices > 1 ? "s" : ""}` : ""}`
+      : `${timeLeft(c)} · shared by ${c.ownerName || "someone"}`;
+    const li = el("li", { className: c.id === currentId ? "active" : "" },
+      el("div", { className: "chat-name", textContent: c.name }),
+      el("div", { className: "chat-sub", textContent: sub }));
+    if (ms(c.expiresAt) - Date.now() < 3600e3) li.classList.add("soon");
+    li.onclick = () => openChat(c.id);
+    list.append(li);
+  }
+}
+
+$("#newChatBtn").onclick = async () => {
+  const r = await modal({
+    title: "New chat",
+    body: "Give it any name. It disappears after 24 hours (you can extend it).",
+    input: { placeholder: "e.g. Uni files, Work PC, Trip photos", value: "", maxLength: 60 },
+    buttons: [{ label: "Cancel", value: "cancel" }, { label: "Create", value: "ok", primary: true }],
+  });
+  if (r.value !== "ok") return;
+  const name = r.input || `Chat ${new Date().toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
+  try {
+    const ref = await addDoc(collection(db, "chats"), {
+      name,
+      ownerUid: me.uid,
+      ownerName: firstName(),
+      createdAt: serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + H24),
+      guestUids: [],
+      guests: {},
+    });
+    openWhenReady = ref.id;
+    if (chats.has(ref.id)) { openWhenReady = null; openChat(ref.id); }
+  } catch (e) { fail(e); }
+};
+
+// refresh countdowns
+setInterval(() => {
+  if (!me) return;
+  renderChatList();
+  if (currentId) renderChatHeader();
+}, 30e3);
+
+// ------------------------------------------------------------------ chat view
+function openChat(id) {
+  if (!chats.has(id)) return;
+  unsubMessages?.();
+  currentId = id;
+  localStorage.setItem("temp:lastChat", id);
+  msgEls.clear();
+  $("#messages").replaceChildren();
+  $("#pending").replaceChildren();
+  $("#noChat").hidden = true;
+  $("#chatPane").hidden = false;
+  document.body.classList.add("in-chat");
+  renderChatHeader();
+  renderChatList();
+
+  const box = $("#messages"), scroller = $("#scroller");
+  let first = true;
+  unsubMessages = onSnapshot(
+    query(collection(db, "chats", id, "messages"), orderBy("createdAt")),
+    (snap) => {
+      const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+      let mineAdded = false;
+      for (const ch of snap.docChanges()) {
+        const old = msgEls.get(ch.doc.id);
+        if (ch.type === "removed") { old?.remove(); msgEls.delete(ch.doc.id); continue; }
+        const data = ch.doc.data({ serverTimestamps: "estimate" });
+        if (ch.type === "modified") old?.remove();
+        else if (data.senderUid === me.uid) mineAdded = true;
+        const node = renderMessage(ch.doc.id, data);
+        box.insertBefore(node, box.children[ch.newIndex] || null);
+        msgEls.set(ch.doc.id, node);
+      }
+      if (first || nearBottom || mineAdded) scrollToBottom();
+      first = false;
+    },
+    (e) => {
+      if (currentId === id) { closeChat(); toast(e.code === "permission-denied" ? "You no longer have access to this chat" : e.message, true); }
+    },
+  );
+  if (matchMedia("(pointer: fine)").matches) $("#textInput").focus();
+}
+
+function scrollToBottom() {
+  const s = $("#scroller");
+  requestAnimationFrame(() => (s.scrollTop = s.scrollHeight));
+}
+
+function closeChat() {
+  unsubMessages?.();
+  unsubMessages = null;
+  currentId = null;
+  $("#chatPane").hidden = true;
+  $("#noChat").hidden = false;
+  document.body.classList.remove("in-chat");
+  if (me) renderChatList();
+}
+$("#backBtn").onclick = () => { localStorage.removeItem("temp:lastChat"); closeChat(); };
+
+function renderChatHeader() {
+  const c = chats.get(currentId);
+  if (!c) return;
+  $("#chatName").textContent = c.name;
+  const t = $("#chatTimer");
+  t.textContent = isOwner(c) ? timeLeft(c) : `${timeLeft(c)} · shared by ${c.ownerName || "someone"}`;
+  t.classList.toggle("soon", ms(c.expiresAt) - Date.now() < 3600e3);
+  document.body.classList.toggle("owner", isOwner(c));
+  const expired = !isLive(c);
+  $("#textInput").disabled = expired;
+  $("#sendBtn").disabled = expired;
+}
+
+function renderMessage(id, m) {
+  const mine = m.senderUid === me.uid;
+  const c = chats.get(currentId);
+  const wrap = el("div", { className: "msg" + (mine ? " mine" : "") });
+  const bubble = el("div", { className: "bubble" });
+  const actions = el("div", { className: "actions" });
+
+  if (m.type === "file") {
+    const isImage = /^image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)$/.test(m.contentType || "");
+    const isVideo = /^video\//.test(m.contentType || "");
+    if (isImage) {
+      const img = el("img", { className: "thumb", alt: m.fileName, loading: "lazy" });
+      urlFor(m.storagePath).then((u) => { img.src = u; img.onclick = () => window.open(u, "_blank", "noopener"); })
+        .catch(() => { img.alt = "(file no longer available)"; });
+      bubble.append(img);
+    } else if (isVideo) {
+      const v = el("video", { className: "thumb", controls: true, preload: "metadata" });
+      urlFor(m.storagePath).then((u) => (v.src = u)).catch(() => {});
+      bubble.append(v);
+    }
+    const ext = (m.fileName.split(".").pop() || "file").slice(0, 4).toUpperCase();
+    const dl = el("a", { className: "btn small", textContent: "Download", target: "_blank", rel: "noopener" });
+    urlFor(m.storagePath).then((u) => (dl.href = u)).catch(() => { dl.textContent = "Unavailable"; });
+    bubble.append(el("div", { className: "file" },
+      el("span", { className: "ext", textContent: ext }),
+      el("div", { className: "file-info" },
+        el("div", { className: "file-name", textContent: m.fileName, title: m.fileName }),
+        el("div", { className: "file-size", textContent: human(m.fileSize || 0) })),
+      dl));
+  } else {
+    const t = el("div", { className: "text" });
+    linkify(t, m.text || "");
+    bubble.append(t);
+    const copy = el("button", { className: "ghost small", textContent: "Copy", type: "button" });
+    copy.onclick = () => copyText(m.text || "");
+    actions.append(copy);
+  }
+
+  if (mine || isOwner(c)) {
+    const del = el("button", { className: "ghost small danger-text", textContent: "Delete", type: "button" });
+    del.onclick = () => deleteMessage(id, m);
+    actions.append(del);
+  }
+  const meta = el("div", { className: "meta" },
+    el("span", { textContent: `${m.senderLabel || "?"} · ${fmtTime(ms(m.createdAt))}` }), actions);
+  wrap.append(bubble, meta);
+  // double-click / double-tap a text bubble to copy it
+  if (m.type !== "file") bubble.ondblclick = () => copyText(m.text || "");
+  return wrap;
+}
+
+async function deleteMessage(id, m) {
+  try {
+    await deleteDoc(doc(db, "chats", currentId, "messages", id));
+    if (m.type === "file") await deleteObject(storageRef(storage, m.storagePath)).catch(() => {});
+  } catch (e) { fail(e); }
+}
+
+// ---- chat options (owner: rename/extend/devices/delete; guest: leave)
+$("#addDeviceBtn").onclick = () => showAddDevice(currentId);
+
+$("#moreBtn").onclick = async () => {
+  const c = chats.get(currentId);
+  if (!c) return;
+  if (!isOwner(c)) {
+    const r = await modal({
+      title: c.name,
+      body: `Shared with you by ${c.ownerName || "someone"}. ${timeLeft(c)}.`,
+      buttons: [{ label: "Close", value: "cancel" }, { label: "Leave chat", value: "leave", danger: true }],
+    });
+    if (r.value === "leave") { const id = currentId; closeChat(); await leaveChat(id).catch(fail); }
+    return;
+  }
+  const r = await modal({
+    title: c.name,
+    body: `Created ${fmtTime(ms(c.createdAt))} · ${timeLeft(c)}`,
+    buttons: [
+      { label: "Rename", value: "rename" },
+      { label: "Reset to 24h", value: "extend" },
+      { label: `Devices (${(c.guestUids || []).length})`, value: "devices" },
+      { label: "Delete chat", value: "delete", danger: true },
+    ],
+  });
+  try {
+    if (r.value === "rename") {
+      const n = await modal({
+        title: "Rename chat", input: { value: c.name, maxLength: 60 },
+        buttons: [{ label: "Cancel", value: "cancel" }, { label: "Save", value: "ok", primary: true }],
+      });
+      if (n.value === "ok" && n.input) await updateDoc(doc(db, "chats", c.id), { name: n.input });
+    } else if (r.value === "extend") {
+      await updateDoc(doc(db, "chats", c.id), { expiresAt: Timestamp.fromMillis(Date.now() + H24) });
+      toast("The chat now lasts another 24 hours");
+    } else if (r.value === "devices") {
+      await showDevices(c.id);
+    } else if (r.value === "delete") {
+      const ok = await modal({
+        title: "Delete this chat?", body: "All messages and files are removed for every device.",
+        buttons: [{ label: "Cancel", value: "cancel" }, { label: "Delete", value: "ok", danger: true }],
+      });
+      if (ok.value === "ok") { closeChat(); await deleteDoc(doc(db, "chats", c.id)); toast("Chat deleted"); }
+    }
+  } catch (e) { fail(e); }
+};
+
+async function showDevices(chatId) {
+  const c = chats.get(chatId);
+  const guests = Object.entries(c.guests || {}).sort((a, b) => ms(a[1].joinedAt) - ms(b[1].joinedAt));
+  const list = el("ul", { className: "devices" });
+  if (!guests.length) list.append(el("li", { className: "muted", textContent: "No extra devices. Use Add device to open this chat somewhere else." }));
+  for (const [uid, g] of guests) {
+    const rm = el("button", { className: "danger small", textContent: "Remove", type: "button" });
+    rm.onclick = async () => {
+      try {
+        await updateDoc(doc(db, "chats", chatId), { guestUids: arrayRemove(uid), [`guests.${uid}`]: deleteField() });
+        rm.closest("li").remove();
+        toast("Device removed");
+      } catch (e) { fail(e); }
+    };
+    list.append(el("li", {}, el("div", {},
+      el("div", { textContent: g.label || "Device" }),
+      el("div", { className: "muted small-text", textContent: `added ${fmtTime(ms(g.joinedAt))}` })), rm));
+  }
+  await modal({ title: "Devices with access", body: list, buttons: [{ label: "Close", value: "cancel" }] });
+}
+
+function makeCode() {
+  const a = new Uint32Array(8);
+  crypto.getRandomValues(a);
+  return [...a].map((x) => CODE_ALPHABET[x % CODE_ALPHABET.length]).join("");
+}
+
+async function showAddDevice(chatId) {
+  const codeEl = el("div", { className: "big-code", textContent: "…" });
+  const timer = el("div", { className: "muted center-text" });
+  const body = el("div", {},
+    el("p", {}, "On the other device open ", el("b", { textContent: location.host }), " and type this code:"),
+    codeEl, timer,
+    el("p", { className: "muted small-text", textContent: "It works once and expires in 10 minutes. The device can then see only this chat, until the chat expires or you remove the device." }));
+  let tick, expires;
+  const generate = async () => {
+    const code = makeCode();
+    expires = Date.now() + CODE_TTL;
+    codeEl.textContent = "…";
+    await setDoc(doc(db, "codes", code), { chatId, ownerUid: me.uid, expiresAt: Timestamp.fromMillis(expires) });
+    codeEl.textContent = prettyCode(code);
+  };
+  const r = modal({
+    title: "Add a device", body,
+    buttons: [{ label: "New code", value: "again" }, { label: "Done", value: "cancel", primary: true }],
+    onOpen: (form) => {
+      form.querySelector('button[value="again"]').addEventListener("click", (e) => { e.preventDefault(); generate().catch(fail); });
+      tick = setInterval(() => {
+        const left = Math.max(0, expires - Date.now());
+        timer.textContent = left ? `expires in ${Math.floor(left / 60e3)}:${String(Math.floor((left % 60e3) / 1e3)).padStart(2, "0")}` : "expired, tap New code";
+      }, 500);
+    },
+  });
+  generate().catch((e) => { codeEl.textContent = "error"; fail(e); });
+  await r;
+  clearInterval(tick);
+}
+
+// ------------------------------------------------------------------ sending
+const ta = $("#textInput");
+function autosize() {
+  ta.style.height = "auto";
+  ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+}
+ta.addEventListener("input", autosize);
+ta.addEventListener("keydown", (e) => {
+  const touch = matchMedia("(pointer: coarse)").matches;
+  if (e.key === "Enter" && !e.shiftKey && !touch && !e.isComposing) {
+    e.preventDefault();
+    sendText();
+  }
+});
+$("#composer").onsubmit = (e) => { e.preventDefault(); sendText(); };
+
+async function sendText(chatId = currentId, text = ta.value) {
+  text = text.trim();
+  if (!text || !chatId) return;
+  if (chatId === currentId && text === ta.value.trim()) { ta.value = ""; autosize(); }
+  if (text.length > MAX_TEXT) {
+    // very long text goes as a .txt file
+    return sendFiles([new File([text], `text-${Date.now()}.txt`, { type: "text/plain" })], chatId);
+  }
+  try {
+    await addDoc(collection(db, "chats", chatId, "messages"), {
+      type: "text", text, senderUid: me.uid, senderLabel: myLabel(), createdAt: serverTimestamp(),
+    });
+  } catch (e) {
+    if (chatId === currentId && !ta.value) { ta.value = text; autosize(); }
+    fail(e);
+  }
+}
+
+function safeName(name) {
+  return (name || "file").replace(/[\/\\#?\[\]*]/g, "_").slice(0, 150) || "file";
+}
+
+async function sendFiles(files, chatId = currentId) {
+  if (!chatId) return;
+  for (const f of files) {
+    if (f.size > MAX_FILE) { toast(`${f.name} is larger than ${human(MAX_FILE)}`, true); continue; }
+    const name = safeName(f.name);
+    const msgRef = doc(collection(db, "chats", chatId, "messages"));
+    const path = `chats/${chatId}/${msgRef.id}/${name}`;
+    const bar = el("div", { className: "bar" }, el("i"));
+    const cancel = el("button", { className: "ghost small", textContent: "Cancel", type: "button" });
+    const row = el("div", { className: "upload" }, el("span", { className: "file-name", textContent: name }), bar, cancel);
+    if (chatId === currentId) { $("#pending").append(row); scrollToBottom(); }
+    const task = uploadBytesResumable(storageRef(storage, path), f, {
+      contentType: f.type || "application/octet-stream",
+      contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+    });
+    cancel.onclick = () => task.cancel();
+    task.on("state_changed", (s) => { bar.firstChild.style.width = `${(100 * s.bytesTransferred) / (s.totalBytes || 1)}%`; });
+    try {
+      await task;
+      await setDoc(msgRef, {
+        type: "file", fileName: name, fileSize: f.size, contentType: f.type || "",
+        storagePath: path, senderUid: me.uid, senderLabel: myLabel(), createdAt: serverTimestamp(),
+      });
+    } catch (e) {
+      if (e.code !== "storage/canceled") fail(e);
+    } finally {
+      row.remove();
+    }
+  }
+}
+
+$("#fileInput").onchange = (e) => { sendFiles([...e.target.files]); e.target.value = ""; };
+
+// paste screenshots/files
+document.addEventListener("paste", (e) => {
+  if (!currentId || $("#modal").open) return;
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) {
+    e.preventDefault();
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-");
+    sendFiles(files.map((f) => (f.name === "image.png" ? new File([f], `screenshot-${stamp}.png`, { type: f.type }) : f)));
+  }
+});
+
+// drag & drop
+let dragDepth = 0;
+const pane = $("#chatPane");
+pane.addEventListener("dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { dragDepth++; pane.classList.add("dragging"); } });
+pane.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; pane.classList.remove("dragging"); } });
+pane.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); });
+pane.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  pane.classList.remove("dragging");
+  const files = [...(e.dataTransfer?.files || [])];
+  if (files.length) sendFiles(files);
+  else {
+    const text = e.dataTransfer.getData("text");
+    if (text) sendText(currentId, text);
+  }
+});
+
+// ------------------------------------------------------------------ share from other apps (installed PWA)
+async function handleSharedContent() {
+  if (!new URLSearchParams(location.search).has("share") || !("caches" in window)) return;
+  const cache = await caches.open("temp-share");
+  const text = (await (await cache.match("/shared/text"))?.text()) || "";
+  const meta = JSON.parse((await (await cache.match("/shared/meta"))?.text()) || "[]");
+  const files = [];
+  for (const f of meta) {
+    const r = await cache.match(`/shared/file/${f.i}`);
+    if (r) files.push(new File([await r.blob()], f.name, { type: f.type }));
+  }
+  await caches.delete("temp-share");
+  history.replaceState(null, "", "/");
+  if (!text && !files.length) return;
+
+  const live = liveChats();
+  const what = [files.length ? `${files.length} file${files.length > 1 ? "s" : ""}` : "", text ? "text" : ""].filter(Boolean).join(" + ");
+  const r = await modal({
+    title: "Send to which chat?",
+    body: `Sharing ${what}`,
+    buttons: [...live.slice(0, 8).map((c) => ({ label: c.name, value: c.id })),
+      ...(me.isAnonymous ? [] : [{ label: "+ New chat", value: "new", primary: true }]),
+      { label: "Cancel", value: "cancel" }],
+  });
+  let target = r.value;
+  if (target === "cancel" || !target) return;
+  if (target === "new") {
+    const ref = await addDoc(collection(db, "chats"), {
+      name: `Shared ${new Date().toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}`,
+      ownerUid: me.uid, ownerName: firstName(), createdAt: serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + H24), guestUids: [], guests: {},
+    });
+    target = ref.id;
+    openWhenReady = target;
+  } else {
+    openChat(target);
+  }
+  if (text) await sendText(target, text);
+  if (files.length) await sendFiles(files, target);
+}

@@ -1,0 +1,21 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Files live at chats/{chatId}/{messageId}/{fileName}; access follows chat membership in Firestore.
+    match /chats/{chatId}/{messageId}/{fileName} {
+      function chat() { return firestore.get(/databases/(default)/documents/chats/$(chatId)).data; }
+      function member() {
+        return request.auth != null
+          && (chat().ownerUid == request.auth.uid || request.auth.uid in chat().guestUids);
+      }
+      allow read: if member();
+      allow create: if member()
+        && chat().expiresAt > request.time
+        && request.resource.size <= 100 * 1024 * 1024;
+      allow delete: if member();
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
