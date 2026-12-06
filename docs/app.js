@@ -987,7 +987,7 @@ async function downloadZip(id, only = null) {
     .sort((a, b) => ms(a.created_at) - ms(b.created_at));
   if (!msgs.length) return toast("This chat is empty");
   if (!msgs.some((m) => m.kind === "file")) {   // text only: a plain .txt is enough
-    save(new Blob(["﻿" + transcriptText(c, msgs, new Map())], { type: "text/plain;charset=utf-8" }), `${zipSafe(c.name)} ${stamp}.txt`);
+    save(new Blob([await transcriptHtml(c, msgs, new Map(), new Map())], { type: "text/html;charset=utf-8" }), `${zipSafe(c.name)} ${stamp}.html`);
     return toast("Downloaded");
   }
   toast("Preparing the .zip…");
@@ -1003,6 +1003,7 @@ async function downloadZip(id, only = null) {
   };
   const fileMsgs = msgs.filter((m) => m.kind === "file");
   const paths = new Map();   // message id -> path inside the zip (missing = could not be downloaded)
+  const blobs = new Map();   // message id -> file contents, embedded into chat.html
   let done = 0;
   for (const m of fileMsgs) {
     const type = m.content_type || "";
@@ -1011,14 +1012,16 @@ async function downloadZip(id, only = null) {
     try {
       const res = await fetch(await urlFor(m.storage_path));
       if (!res.ok) throw new Error(res.status);
-      zip.file(path, await res.blob(), { binary: true });
+      const blob = await res.blob();
+      zip.file(path, blob, { binary: true });
       paths.set(m.id, path);
+      blobs.set(m.id, blob);
     } catch { /* listed as missing in the transcript */ }
     toast(`Preparing the .zip… ${++done}/${fileMsgs.length} files`);
   }
   const failed = fileMsgs.length - paths.size;
-  zip.file("chat.txt", "﻿" + transcriptText(c, msgs, paths), { compression: "DEFLATE" });
-  zip.file("chat.html", transcriptHtml(c, msgs, paths), { compression: "DEFLATE" });
+  toast("Preparing the .zip… building chat.html");
+  zip.file("chat.html", await transcriptHtml(c, msgs, paths, blobs), { compression: "DEFLATE" });
   // images/videos are already compressed, so files are stored as-is (fast)
   const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
   save(blob, `${zipSafe(c.name)} ${stamp}.zip`);
@@ -1059,61 +1062,67 @@ function exportSummary(c, msgs, paths) {
   ];
 }
 
-function transcriptText(c, msgs, paths) {
-  const W = 56;
-  const out = [c.name, "─".repeat(W)];
-  for (const [k, v] of exportSummary(c, msgs, paths)) out.push(`${k.padEnd(10)}${v}`);
-  out.push("─".repeat(W));
-  for (const day of groupForExport(msgs)) {
-    const title = ` ${tDay(day.t)} `;
-    out.push("", "", `══${title}${"═".repeat(Math.max(4, W - 2 - title.length))}`);
-    for (const g of day.groups) {
-      out.push("", g.label);
-      for (const m of g.msgs) {
-        const time = tTime(m.created_at);
-        const pad = " ".repeat(time.length + 4);
-        let body;
-        if (m.kind === "text") body = m.body || "";
-        else {
-          const path = paths.get(m.id);
-          body = path ? `[${kindWord(m)}] ${path}  (${human(m.file_size || 0)})`
-            : `[${kindWord(m)}] ${m.file_name}  (${human(m.file_size || 0)}, not included: could not be downloaded)`;
-        }
-        body.split(/\r?\n/).forEach((line, i) => out.push(i ? pad + line : `  ${time}  ${line}`));
-      }
-    }
-  }
-  out.push("", "", "─".repeat(W), "Tip: open chat.html in a browser to see the chat with its photos.");
-  return out.join("\r\n") + "\r\n";
-}
+const EMBED_MAX = 40 * 1024 * 1024;     // files up to this size go inside chat.html
+const EMBED_TOTAL = 250 * 1024 * 1024;  // ...as long as chat.html stays below this
 
-function transcriptHtml(c, msgs, paths) {
+const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+/** One self-contained page: works even when opened straight from inside the .zip. */
+async function transcriptHtml(c, msgs, paths, blobs) {
   const esc = (t) => String(t).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
-  const linkified = (t) => esc(t).replace(/(https?:\/\/[^\s<]+[^\s<.,:;"')\]!?])/g, '<a href="$1">$1</a>');
+  const linkified = (t) => esc(t).replace(/(https?:\/\/[^\s<]+[^\s<.,:;"')\]!?])/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
   const href = (p) => p.split("/").map(encodeURIComponent).join("/");
-  const mine = new Set([me?.id]);
+  // embed files (biggest last, so a size cap drops the fewest)
+  const data = new Map();
+  let total = 0;
+  for (const m of [...msgs].filter((x) => blobs.has(x.id)).sort((a, b) => blobs.get(a.id).size - blobs.get(b.id).size)) {
+    const b = blobs.get(m.id);
+    if (b.size > EMBED_MAX || total + b.size > EMBED_TOTAL) continue;
+    const type = m.content_type || b.type || "application/octet-stream";
+    data.set(m.id, await blobToDataUrl(new Blob([b], { type })));
+    total += b.size;
+  }
+  const files = [];   // [name, type, dataUrl] for the Open/Save buttons
   let body = "";
   for (const day of groupForExport(msgs)) {
     body += `<div class="day"><span>${esc(tDay(day.t))}</span></div>`;
     for (const g of day.groups) {
-      const side = mine.has(g.sender) ? "me" : "them";
+      const side = g.sender === me?.id ? "me" : "them";
       body += `<div class="group ${side}"><div class="who">${esc(g.label)}</div>`;
       for (const m of g.msgs) {
-        let inner;
-        const path = paths.get(m.id);
-        if (m.kind === "text") inner = `<div class="text" dir="auto">${linkified(m.body || "")}</div>`;
-        else if (path && (m.content_type || "").startsWith("image/")) inner = `<a href="${href(path)}"><img src="${href(path)}" alt="${esc(m.file_name)}" loading="lazy"></a>`;
-        else if (path && (m.content_type || "").startsWith("video/")) inner = `<video src="${href(path)}" controls preload="metadata"></video>`;
-        else inner = "";
-        if (m.kind === "file") {
-          inner += `<div class="file"><span class="ext">${esc(extOf(m.file_name))}</span><span class="fn">${path ? `<a href="${href(path)}">${esc(m.file_name)}</a>` : `${esc(m.file_name)} <em>(not included)</em>`}<small>${esc(human(m.file_size || 0))}</small></span></div>`;
+        let inner = "";
+        if (m.kind === "text") {
+          inner = `<div class="text" dir="auto">${linkified(m.body || "")}</div>`;
+        } else {
+          const type = m.content_type || "";
+          const src = data.get(m.id);
+          const path = paths.get(m.id);
+          if (src && type.startsWith("image/")) inner += `<img src="${src}" alt="${esc(m.file_name)}" class="zoomable">`;
+          else if (src && type.startsWith("video/")) inner += `<video src="${src}" controls preload="metadata"></video>`;
+          let actions = "";
+          if (src) {
+            const n = files.push([m.file_name, type, src]) - 1;
+            const canOpen = isPdf(m) || type.startsWith("image/") || type.startsWith("text/") || type.startsWith("video/") || type.startsWith("audio/");
+            actions = `${canOpen ? `<button data-open="${n}">Open</button>` : ""}<button data-save="${n}">Save</button>`;
+          } else if (path) {
+            actions = `<a class="btnlike" href="${href(path)}">Open</a>`;
+          }
+          const note = !path ? " · not included (could not be downloaded)"
+            : !src ? ` · too big to put in this page: it is in the ${esc(path.split("/")[0])} folder of the zip` : "";
+          inner += `<div class="file"><span class="ext">${esc(extOf(m.file_name))}</span><span class="fn"><span class="name">${esc(m.file_name)}</span><small>${esc(human(m.file_size || 0))}${note}</small></span><span class="acts">${actions}</span></div>`;
         }
         body += `<div class="msg"><div class="bubble${m.kind === "file" ? " media" : ""}">${inner}</div><time>${esc(tTime(m.created_at))}</time></div>`;
       }
       body += `</div>`;
     }
   }
-  const summary = exportSummary(c, msgs, paths).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  const summary = exportSummary(c, msgs, paths).filter(([k]) => k !== "Folders").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  const filesJson = JSON.stringify(files).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(c.name)} · Temp</title>
@@ -1134,11 +1143,40 @@ time { font-size: 11.5px; color: var(--muted); flex: none; }
 .bubble { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 8px 12px; min-width: 0; overflow-wrap: anywhere; }
 .me .bubble { background: var(--accent); border-color: var(--accent); color: #fff; } .me .bubble a { color: #fff; }
 .text { white-space: pre-wrap; }
-.bubble.media { padding: 6px; } .bubble img, .bubble video { display: block; max-width: 100%; max-height: 420px; border-radius: 11px; }
-.file { display: flex; align-items: center; gap: 10px; padding: 6px; } .ext { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; font-size: 10.5px; font-weight: 800; background: rgba(127,127,160,.18); flex: none; }
-.fn { display: flex; flex-direction: column; min-width: 0; font-weight: 600; } .fn small { font-weight: 400; opacity: .75; }
+.bubble.media { padding: 6px; width: min(360px, 100%); }
+.bubble img, .bubble video { display: block; width: 100%; max-height: 420px; object-fit: cover; border-radius: 11px; background: #0002; }
+.bubble video { object-fit: contain; background: #000; }
+img.zoomable { cursor: zoom-in; }
+.file { display: flex; align-items: center; gap: 10px; padding: 6px; }
+.ext { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; font-size: 10.5px; font-weight: 800; background: rgba(127,127,160,.18); flex: none; }
+.fn { display: flex; flex-direction: column; min-width: 0; flex: 1; } .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .fn small { opacity: .75; }
+.acts { display: flex; gap: 6px; flex: none; }
+.acts button, .btnlike { font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 9px; border: 0; cursor: pointer; text-decoration: none;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.me .acts button, .me .btnlike { background: rgba(255,255,255,.22); color: #fff; }
+#lb { position: fixed; inset: 0; background: rgba(5,6,12,.92); display: none; align-items: center; justify-content: center; cursor: zoom-out; z-index: 9; }
+#lb.on { display: flex; } #lb img { max-width: 96vw; max-height: 94vh; object-fit: contain; }
 </style></head>
-<body><main><header><h1>${esc(c.name)}</h1><dl>${summary}</dl></header>${body}</main></body></html>`;
+<body><main><header><h1>${esc(c.name)}</h1><dl>${summary}</dl></header>${body}</main>
+<div id="lb"><img alt=""></div>
+<script>
+const FILES = ${filesJson};
+function blobOf(n) {
+  const [name, type, url] = FILES[n];
+  const bin = atob(url.slice(url.indexOf(",") + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" }));
+}
+document.addEventListener("click", (e) => {
+  const o = e.target.closest("[data-open]"), s = e.target.closest("[data-save]");
+  if (o) window.open(blobOf(+o.dataset.open), "_blank");
+  if (s) { const a = document.createElement("a"); a.href = blobOf(+s.dataset.save); a.download = FILES[+s.dataset.save][0]; document.body.append(a); a.click(); a.remove(); }
+  if (e.target.classList.contains("zoomable")) { lb.querySelector("img").src = e.target.src; lb.classList.add("on"); }
+  else if (e.target.closest("#lb")) lb.classList.remove("on");
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") lb.classList.remove("on"); });
+</script></body></html>`;
 }
 
 async function showDevices(chatId) {
