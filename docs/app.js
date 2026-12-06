@@ -1478,6 +1478,7 @@ function renderDetails() {
   // files, newest first
   const files = [...msgData.values()].filter((x) => x.kind === "file").sort((a, b) => ms(b.created_at) - ms(a.created_at));
   $("#dFilesLabel").textContent = `Files · ${files.length}`;
+  $("#dZipBtn").hidden = !files.length;
   const fl = $("#dFiles");
   fl.replaceChildren();
   if (!files.length) fl.append(el("li", { className: "muted small-text", textContent: "Files you send show up here." }));
@@ -1539,3 +1540,21 @@ function renderCodeBox() {
     el("div", { className: "code-timer muted small-text", textContent: timer }));
 }
 setInterval(() => { if (currentId && codes.has(currentId)) renderCodeBox(); }, 1000);
+
+// hide / show the details panel (remembered on this device)
+function setDetailsHidden(hidden) {
+  document.body.classList.toggle("details-hidden", hidden);
+  localStorage.setItem("temp:detailsHidden", hidden ? "1" : "");
+}
+setDetailsHidden(localStorage.getItem("temp:detailsHidden") === "1");
+$("#hideDetailsBtn").onclick = () => setDetailsHidden(true);
+$("#showDetailsBtn").onclick = () => setDetailsHidden(false);
+
+// all files of the chat in one .zip
+$("#dZipBtn").onclick = async () => {
+  const files = [...msgData.values()].filter((x) => x.kind === "file").sort((a, b) => ms(a.created_at) - ms(b.created_at));
+  if (!files.length) return;
+  const btn = $("#dZipBtn");
+  btn.disabled = true;
+  try { await downloadZip(currentId, files); } catch (e) { fail(e); } finally { btn.disabled = false; }
+};

@@ -507,3 +507,18 @@ body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
 .d-name b { color: var(--text); font-weight: 600; }
 .d-device:not(.on) .online-dot { background: var(--line); box-shadow: none; }
 .msg.mine .meta { flex-direction: row-reverse; }
+
+/* ---------- details panel: hide / show, download all */
+.d-head, .d-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.d-head .icon { margin: -6px -6px -6px 0; color: var(--muted); }
+.d-row { margin-bottom: 8px; }
+.d-row .d-label { margin: 0; }
+#dZipBtn { color: var(--accent); font-weight: 600; gap: 5px; padding: 3px 8px; }
+#showDetailsBtn { display: none; }
+@media (min-width: 1200px) {
+  body.in-chat.details-hidden #app { grid-template-columns: 300px 1fr; }
+  body.in-chat.details-hidden #details { display: none; }
+  body.in-chat.details-hidden #addDeviceBtn.owner-only { display: none !important; }
+  body.owner.in-chat.details-hidden #addDeviceBtn { display: inline-flex !important; }
+  body.in-chat.details-hidden #showDetailsBtn { display: inline-flex; }
+}
