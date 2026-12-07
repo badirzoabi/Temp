@@ -645,6 +645,7 @@ async function openChat(id) {
   exitSelect();
   closeViewer();
   closePdf();
+  closeChatSearch();
   msgEls.clear();
   msgData.clear();
   $("#messages").replaceChildren();
@@ -756,6 +757,7 @@ function relayout() {
     prev = m;
   });
   renderDetails();
+  if (!$("#chatSearch").hidden) runChatSearch(true);
 }
 
 let pinned = true;   // the user is at the bottom of the chat (so growing content keeps it there)
@@ -777,6 +779,7 @@ function closeChat() {
   exitSelect();
   closeViewer();
   online = [];
+  closeChatSearch();
   $("#chatPane").hidden = true;
   $("#noChat").hidden = false;
   document.body.classList.remove("in-chat");
@@ -1342,6 +1345,8 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
   } else if (selecting && e.key === "Escape") {
     exitSelect();
+  } else if (e.key === "Escape" && !$("#chatSearch").hidden) {
+    closeChatSearch();
   }
 });
 
@@ -1866,4 +1871,93 @@ window.addEventListener("resize", () => {
   if (!pdf) return;
   clearTimeout(pdfResize);
   pdfResize = setTimeout(layoutPdf, 200);
+});
+
+// ------------------------------------------------------------------ search in the open chat
+const canHighlight = typeof Highlight === "function" && !!CSS.highlights;
+let hits = [];      // [{range, node}]
+let hitIdx = -1;
+
+function openChatSearch() {
+  $("#chatSearch").hidden = false;
+  const inp = $("#chatSearchInput");
+  inp.focus();
+  inp.select();
+  if (inp.value) runChatSearch();
+}
+
+function closeChatSearch() {
+  $("#chatSearch").hidden = true;
+  hits = [];
+  hitIdx = -1;
+  if (canHighlight) { CSS.highlights.delete("chat-hit"); CSS.highlights.delete("chat-hit-now"); }
+  document.querySelectorAll(".msg.hit-now").forEach((n) => n.classList.remove("hit-now"));
+}
+
+/** Find every occurrence in message texts and file names (newest match first, like other chat apps). */
+function runChatSearch(keepPlace = false) {
+  const q = $("#chatSearchInput").value.trim().toLowerCase();
+  const prevNode = hits[hitIdx]?.node;
+  hits = [];
+  if (q) {
+    for (const node of $("#messages").querySelectorAll(".msg")) {
+      for (const part of node.querySelectorAll(".text, .file-name")) {
+        const walker = document.createTreeWalker(part, NodeFilter.SHOW_TEXT);
+        for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+          const text = t.data.toLowerCase();
+          for (let i = text.indexOf(q); i !== -1; i = text.indexOf(q, i + q.length)) {
+            const range = document.createRange();
+            range.setStart(t, i);
+            range.setEnd(t, i + q.length);
+            hits.push({ range, node });
+          }
+        }
+      }
+    }
+  }
+  if (keepPlace && prevNode) {
+    const i = hits.findIndex((h) => h.node === prevNode);
+    hitIdx = i >= 0 ? i : hits.length - 1;
+  } else {
+    hitIdx = hits.length - 1;   // start at the newest
+  }
+  showHit(!keepPlace);
+}
+
+function showHit(scroll = true) {
+  const count = $("#chatSearchCount");
+  const q = $("#chatSearchInput").value.trim();
+  count.textContent = !q ? "" : hits.length ? `${hitIdx + 1} of ${hits.length}` : "No results";
+  count.classList.toggle("none", !!q && !hits.length);
+  $("#chatSearchPrev").disabled = hits.length < 2;
+  $("#chatSearchNext").disabled = hits.length < 2;
+  document.querySelectorAll(".msg.hit-now").forEach((n) => n.classList.remove("hit-now"));
+  const cur = hits[hitIdx];
+  if (canHighlight) {
+    CSS.highlights.set("chat-hit", new Highlight(...hits.filter((h) => h !== cur).map((h) => h.range)));
+    if (cur) CSS.highlights.set("chat-hit-now", new Highlight(cur.range)); else CSS.highlights.delete("chat-hit-now");
+  }
+  if (!cur) return;
+  cur.node.classList.add("hit-now");
+  if (scroll) {
+    const el = cur.range.startContainer.parentElement;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+}
+
+function stepHit(d) {
+  if (!hits.length) return;
+  hitIdx = (hitIdx + d + hits.length) % hits.length;
+  showHit();
+}
+
+$("#searchBtn").onclick = () => ($("#chatSearch").hidden ? openChatSearch() : closeChatSearch());
+$("#chatSearchClose").onclick = closeChatSearch;
+$("#chatSearchPrev").onclick = () => stepHit(-1);   // older
+$("#chatSearchNext").onclick = () => stepHit(1);    // newer
+let searchTimer;
+$("#chatSearchInput").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => runChatSearch(), 120); });
+$("#chatSearchInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); stepHit(e.shiftKey ? 1 : -1); }   // Enter walks back in time
+  else if (e.key === "Escape") { e.preventDefault(); closeChatSearch(); }
 });

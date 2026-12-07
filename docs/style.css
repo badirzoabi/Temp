@@ -561,3 +561,18 @@ body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
 .d-file { gap: 8px; }
 .modal-input.code-input { text-align: center; font: 600 22px ui-monospace, Consolas, monospace; letter-spacing: 3px; text-transform: uppercase; }
 .modal-input.code-input::placeholder { letter-spacing: 3px; }
+
+/* ---------- search in chat */
+#chatSearch {
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px 6px 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line); color: var(--muted);
+}
+#chatSearch[hidden] { display: none; }
+#chatSearchInput { flex: 1; min-width: 0; border: 0; background: transparent; padding: 8px 4px; }
+#chatSearchCount { white-space: nowrap; min-width: 52px; text-align: right; }
+#chatSearchCount.none { color: var(--danger); }
+#chatSearch .icon { padding: 6px; }
+::highlight(chat-hit) { background-color: #fde68a; color: #1b1e2b; }
+::highlight(chat-hit-now) { background-color: #f59e0b; color: #000; }
+.msg.hit-now .bubble { box-shadow: 0 0 0 2px #f59e0b; }
+@media (max-width: 420px) { #addDeviceBtn { display: none !important; } }
