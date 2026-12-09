@@ -1,7 +1,7 @@
 -- =====================================================================
 -- Temp: database setup for Supabase (free plan, no card needed).
 -- Paste this whole file into: Supabase dashboard -> SQL Editor -> New query -> Run.
--- It is safe to run again (it drops and recreates the Temp objects).
+-- It is safe to run again, but it DROPS all chats. To update a running setup use upgrade-2-guest-chats.sql.
 -- =====================================================================
 
 create extension if not exists pg_cron;
@@ -92,6 +92,36 @@ language sql stable as $$
   select auth.uid() is not null and coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) = false;
 $$;
 
+-- who may create a chat with this expiry: Google users up to 24h; no-account (guest)
+-- devices up to 6h and at most 2 live chats at a time
+create or replace function public.can_create_chat(p_expires timestamptz) returns boolean
+language sql stable security definer set search_path = public as $$
+  select auth.uid() is not null and case
+    when public.is_google_user() then p_expires <= now() + interval '25 hours'
+    else p_expires <= now() + interval '6 hours 5 minutes'
+         and (select count(*) from chats where owner_id = auth.uid() and expires_at > now()) < 2
+  end;
+$$;
+
+-- chats created without an account may hold at most 200 MB of files
+create or replace function public.chat_has_room(c uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (
+    select 1 from chats ch where ch.id = c and (
+      not exists (select 1 from auth.users u where u.id = ch.owner_id and u.is_anonymous)
+      or coalesce((select sum((o.metadata ->> 'size')::bigint) from storage.objects o
+                    where o.bucket_id = 'temp' and o.name like c::text || '/%'), 0) < 200 * 1024 * 1024));
+$$;
+
+-- hand out leftover files of deleted chats to any app for removal from Storage
+-- (their chats are gone, so nobody can read them any more; paths hold no file names)
+create or replace function public.claim_trash(p_limit int default 100) returns setof text
+language sql volatile security definer set search_path = public as $$
+  delete from trash_files where path in (select path from trash_files limit least(greatest(p_limit, 1), 500))
+  returning path;
+$$;
+revoke execute on function public.claim_trash(int) from public, anon;
+
 -- safe cast of the first folder of a storage path to uuid
 create or replace function public.path_chat(p text) returns uuid
 language plpgsql immutable as $$
@@ -112,7 +142,8 @@ grant select, insert, delete on public.messages to authenticated;
 grant insert on public.codes to authenticated;
 grant select, delete on public.trash_files to authenticated;
 grant execute on function public.is_owner(uuid), public.is_live(uuid), public.is_member(uuid),
-  public.is_google_user(), public.path_chat(text) to authenticated;
+  public.is_google_user(), public.path_chat(text), public.can_create_chat(timestamptz),
+  public.chat_has_room(uuid), public.claim_trash(int) to authenticated;
 
 -- --------------------------------------------------------------- row level security
 alter table public.chats           enable row level security;
@@ -125,12 +156,12 @@ alter table public.trash_files     enable row level security;
 -- chats
 create policy "chats: members read" on public.chats for select
   using (owner_id = auth.uid() or public.is_member(id));
-create policy "chats: google users create" on public.chats for insert
-  with check (public.is_google_user() and owner_id = auth.uid()
-              and expires_at <= now() + interval '25 hours');
+create policy "chats: create" on public.chats for insert
+  with check (owner_id = auth.uid() and public.can_create_chat(expires_at));
 create policy "chats: owner updates" on public.chats for update
   using (owner_id = auth.uid())
-  with check (owner_id = auth.uid() and expires_at <= now() + interval '25 hours');
+  with check (owner_id = auth.uid() and expires_at <= now() +
+              case when public.is_google_user() then interval '25 hours' else interval '6 hours 5 minutes' end);
 create policy "chats: owner deletes" on public.chats for delete
   using (owner_id = auth.uid());
 -- only name / expiry can be changed, never owner or creation time
@@ -157,7 +188,7 @@ revoke update on public.messages from anon, authenticated;
 
 -- codes: owner creates; nobody can read them (only redeem_code() looks them up)
 create policy "codes: owner creates" on public.codes for insert
-  with check (public.is_google_user() and owner_id = auth.uid() and public.is_owner(chat_id)
+  with check (owner_id = auth.uid() and public.is_owner(chat_id)
               and expires_at <= now() + interval '11 minutes');
 
 -- trash: owner sees and clears own leftovers
@@ -238,11 +269,13 @@ drop policy if exists "temp: members delete" on storage.objects;
 create policy "temp: members read" on storage.objects for select to authenticated
   using (bucket_id = 'temp' and public.is_member(public.path_chat(name)));
 create policy "temp: members upload" on storage.objects for insert to authenticated
-  with check (bucket_id = 'temp' and public.is_member(public.path_chat(name)) and public.is_live(public.path_chat(name)));
+  with check (bucket_id = 'temp' and public.is_member(public.path_chat(name)) and public.is_live(public.path_chat(name))
+              and public.chat_has_room(public.path_chat(name)));
+-- members delete; anyone may remove files whose chat no longer exists (leftovers)
 create policy "temp: members delete" on storage.objects for delete to authenticated
   using (bucket_id = 'temp' and (
     public.is_member(public.path_chat(name))
-    or exists (select 1 from public.trash_files t where t.path = name and t.owner_id = auth.uid())));
+    or not exists (select 1 from public.chats c where c.id = public.path_chat(name))));
 
 -- --------------------------------------------------------------- automatic cleanup every 15 minutes
 do $$ begin perform cron.unschedule('temp-cleanup'); exception when others then null; end $$;
@@ -253,5 +286,6 @@ select cron.schedule('temp-cleanup', '*/15 * * * *', $job$
   -- guest (anonymous) sessions that no longer have any chat
   delete from auth.users u
    where u.is_anonymous and u.created_at < now() - interval '1 day'
-     and not exists (select 1 from public.chat_guests g where g.user_id = u.id);
+     and not exists (select 1 from public.chat_guests g where g.user_id = u.id)
+     and not exists (select 1 from public.chats c where c.owner_id = u.id);
 $job$);

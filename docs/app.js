@@ -11,6 +11,10 @@ const BUCKET = "temp";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I
 const APP_URL = new URL(".", location.href).href;          // works on a sub-path (GitHub Pages)
 const DURATIONS = [3, 6, 12, 24];                          // hours a chat can last
+const GUEST_DURATIONS = [3, 6];                            // ...without an account
+const GUEST_MAX_CHATS = 2;                                 // keep in sync with schema.sql (can_create_chat)
+const GUEST_MAX_MB = 200;                                  // keep in sync with schema.sql (chat_has_room)
+const durations = () => (isAnon() ? GUEST_DURATIONS : DURATIONS);
 const AUTO_LEAD = 3 * 60e3;                                // auto download this long before a chat expires
 
 // ------------------------------------------------------------------ setup
@@ -277,6 +281,15 @@ sb.auth.onAuthStateChange((_event, session) => {
   setTimeout(() => applyUser(user), 0); // don't call Supabase inside this callback
 });
 
+$("#guestBtn").onclick = async () => {
+  const btn = $("#guestBtn");
+  btn.disabled = true;
+  $("#landingErr").textContent = "";
+  try { check(await sb.auth.signInAnonymously()); }
+  catch (e) { $("#landingErr").textContent = e.message; }
+  finally { btn.disabled = false; }
+};
+
 $("#googleBtn").onclick = async () => {
   const { error } = await sb.auth.signInWithOAuth({
     provider: "google",
@@ -346,7 +359,7 @@ codeField($("#codeInput"));
 $("#joinBtn").onclick = async () => {
   const r = await modal({
     title: "Enter a chat code",
-    body: "Codes are made on a signed-in device with Add device.",
+    body: "Get a code on the device that has the chat, with Add device.",
     input: { placeholder: "ABCD-2345", maxLength: 9 },
     buttons: [{ label: "Cancel", value: "cancel" }, { label: "Open chat", value: "ok", primary: true }],
     onOpen: (form) => { const inp = form.querySelector(".modal-input"); inp.classList.add("code-input"); codeField(inp); },
@@ -372,16 +385,35 @@ function renderSideFoot() {
   }
   foot.replaceChildren(
     el("div", { className: "foot-title" }, el("span", { className: "online-dot" }), myLabel()),
-    el("div", { className: "foot-sub", textContent: isAnon() ? "You only see chats you opened with a code." : `Signed in with Google${me.email ? ` · ${me.email}` : ""}` }));
+    el("div", { className: "foot-sub", textContent: isAnon() ? "No account: your chats are kept in this browser only." : `Signed in with Google${me.email ? ` · ${me.email}` : ""}` }));
 }
 
 $("#accountBtn").onclick = async () => {
   if (isAnon()) {
+    const body = el("div", {},
+      el("p", { textContent: "You're using Temp without an account. Your chats live in this browser only: open them on other devices with Add device." }),
+      el("p", { className: "muted", textContent: `Without an account: up to ${GUEST_MAX_CHATS} chats at a time, ${GUEST_DURATIONS.at(-1)} hours each, ${GUEST_MAX_MB} MB of files per chat. Sign in with Google for 24-hour chats that show up on all your devices.` }));
     const r = await modal({
-      title: "Guest device",
-      body: "This browser can open only the chats you unlocked with a code. Leaving removes this device from all of them.",
-      buttons: [{ label: "Close", value: "cancel" }, { label: "Leave & forget this device", value: "leave", danger: true }],
+      title: "No account", body,
+      buttons: [
+        { label: "Sign in with Google", value: "google", primary: true },
+        { label: "Leave & forget this device", value: "leave", danger: true },
+        { label: "Close", value: "cancel" }],
+      stacked: true,
     });
+    if (r.value === "google") {
+      const own = liveChats().filter(isOwner).length;
+      if (own) {
+        const ok = await modal({
+          title: "Switch to Google?",
+          body: `The ${own} chat${own > 1 ? "s" : ""} you made without an account will no longer open on this device (${own > 1 ? "they" : "it"} still disappear${own > 1 ? "" : "s"} on time). Download anything you want to keep first.`,
+          buttons: [{ label: "Cancel", value: "cancel" }, { label: "Continue", value: "ok", primary: true }],
+        });
+        if (ok.value !== "ok") return;
+      }
+      $("#googleBtn").click();
+      return;
+    }
     if (r.value === "leave") {
       try {
         check(await sb.from("chat_guests").delete().eq("user_id", me.id));
@@ -453,7 +485,7 @@ function subscribeChats() {
     .on("postgres_changes", { event: "DELETE", schema: "public", table: "messages" }, previewsSoon)
     .subscribe((status) => { if (status === "SUBSCRIBED" && chatsLoaded) reloadSoon(); });
   loadChats();
-  if (!isAnon()) cleanupTrash();
+  cleanupTrash();
 }
 
 function chatsChanged() {
@@ -494,7 +526,7 @@ function renderChatList() {
   $("#listLabel").hidden = !all.length;
   $("#listLabel").textContent = q ? (live.length ? "Results" : "No chats match") : "Active chats";
   $("#searchBox").hidden = all.length < 2 && !q;
-  if (isAnon()) $("#emptyChats").innerHTML = "No chats on this device.<br>Use <b>Enter code</b> to open one.";
+  if (isAnon()) $("#emptyChats").innerHTML = "No chats yet.<br>Create one with <b>+ New chat</b>, or use <b>Enter code</b> to open one from another device.";
   for (const c of live) {
     const last = lastMsg.get(c.id);
     const auto = isAuto(c.id) ? el("span", { className: "auto-badge", title: "Auto download is on for this device", textContent: "⤓" }) : null;
@@ -527,9 +559,13 @@ function renderChatList() {
   }
 }
 
-async function createChat(name, hours = 24) {
+/** Without an account: how many more chats this device may create right now. */
+const guestChatsLeft = () => GUEST_MAX_CHATS - liveChats().filter(isOwner).length;
+
+async function createChat(name, hours = durations().at(-1)) {
+  if (isAnon() && guestChatsLeft() <= 0) throw new Error(`Without an account you can have ${GUEST_MAX_CHATS} chats at a time. Delete one, or sign in with Google.`);
   const row = check(await sb.from("chats")
-    .insert({ name, owner_name: firstName(), expires_at: new Date(Date.now() + hours * 3600e3).toISOString() })
+    .insert({ name, owner_name: isAnon() ? "Guest" : firstName(), expires_at: new Date(Date.now() + hours * 3600e3).toISOString() })
     .select("*, chat_guests(user_id, label, joined_at)").single());
   chats.set(row.id, row);
   renderChatList();
@@ -537,10 +573,10 @@ async function createChat(name, hours = 24) {
 }
 
 /** Segmented 3h / 6h / 12h / 24h picker. */
-function durationPicker(initial = 24) {
+function durationPicker(initial = durations().at(-1)) {
   const box = el("div", { className: "seg", role: "radiogroup" });
   box.value = initial;
-  for (const h of DURATIONS) {
+  for (const h of durations()) {
     const b = el("button", { type: "button", textContent: `${h}h`, className: h === initial ? "on" : "" });
     b.setAttribute("role", "radio");
     b.onclick = () => {
@@ -561,12 +597,22 @@ function switchRow(title, sub, on = false) {
 }
 
 $("#newChatBtn").onclick = async () => {
-  const dur = durationPicker(24);
+  if (isAnon() && guestChatsLeft() <= 0) {
+    const r = await modal({
+      title: "Chat limit reached",
+      body: `Without an account you can have ${GUEST_MAX_CHATS} chats at a time. Delete one, or sign in with Google for more.`,
+      buttons: [{ label: "OK", value: "cancel" }, { label: "Sign in with Google", value: "google", primary: true }],
+    });
+    if (r.value === "google") $("#accountBtn").click();
+    return;
+  }
+  const dur = durationPicker();
   const auto = switchRow("Auto download", "Save a .zip of the chat on this device just before it expires", false);
   const r = await modal({
     title: "New chat",
     input: { placeholder: "Name, e.g. Uni files, Work PC, Trip photos", maxLength: 60 },
-    after: el("div", { className: "new-opts" }, el("div", { className: "opt-label", textContent: "Disappears after" }), dur, auto),
+    after: el("div", { className: "new-opts" }, el("div", { className: "opt-label", textContent: "Disappears after" }), dur, auto,
+      isAnon() ? el("p", { className: "muted small-text guest-note", textContent: `No account: up to ${GUEST_DURATIONS.at(-1)} hours and ${GUEST_MAX_MB} MB of files. Sign in with Google for 24-hour chats on all your devices.` }) : null),
     buttons: [{ label: "Cancel", value: "cancel" }, { label: "Create", value: "ok", primary: true }],
   });
   if (r.value !== "ok") return;
@@ -619,11 +665,9 @@ async function checkAutoDownloads() {
 // files of deleted/expired chats: remove them from Storage (listed by a database trigger)
 async function cleanupTrash() {
   try {
-    const rows = check(await sb.from("trash_files").select("path").limit(500));
-    if (!rows.length) return;
-    const paths = rows.map((r) => r.path);
-    await sb.storage.from(BUCKET).remove(paths);
-    await sb.from("trash_files").delete().in("path", paths);
+    const paths = check(await sb.rpc("claim_trash", { p_limit: 200 })) || [];
+    const list = paths.map((p) => (typeof p === "string" ? p : p.claim_trash)).filter(Boolean);
+    if (list.length) await sb.storage.from(BUCKET).remove(list);
   } catch (e) { console.warn("trash cleanup", e); }
 }
 
@@ -953,11 +997,11 @@ async function chatMenu(id) {
       const t = await modal({
         title: "Change time left",
         body: `Now: ${timeLeft(c)}. From now on, the chat will last:`,
-        buttons: [...DURATIONS.map((h) => ({ label: `${h} hours`, value: String(h) })), { label: "Cancel", value: "cancel" }],
+        buttons: [...durations().map((h) => ({ label: `${h} hours`, value: String(h) })), { label: "Cancel", value: "cancel" }],
         stacked: true,
       });
       const h = +t.value;
-      if (!DURATIONS.includes(h)) return;
+      if (!durations().includes(h)) return;
       check(await sb.from("chats").update({ expires_at: new Date(Date.now() + h * 3600e3).toISOString() }).eq("id", id));
       await loadChats();
       toast(`The chat now lasts ${h} more hours`);
@@ -1499,13 +1543,10 @@ async function sendText(chatId = currentId, text = ta.value) {
   }
 }
 
-/** Storage keys must be plain ASCII; the real name is kept in the message row. */
-function storageKey(name) {
+/** Plain ASCII extension for the storage key, e.g. ".pdf". */
+function storageExt(name) {
   const dot = name.lastIndexOf(".");
-  const ext = dot > 0 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, "").slice(0, 10) : "";
-  const stem = (dot > 0 ? name.slice(0, dot) : name).normalize("NFKD")
-    .replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80);
-  return (stem || "file") + ext;
+  return dot > 0 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, "").slice(0, 10).toLowerCase() : "";
 }
 
 function upload(path, file, onProgress) {
@@ -1523,6 +1564,9 @@ function upload(path, file, onProgress) {
         if (xhr.status < 300) return resolve();
         let msg = `Upload failed (${xhr.status})`;
         try { msg = JSON.parse(xhr.responseText).message || msg; } catch {}
+        if (/row-level security|unauthorized/i.test(msg) && xhr.status !== 401) {
+          msg = `This chat is full: chats made without an account can hold ${GUEST_MAX_MB} MB of files.`;
+        }
         reject(new Error(msg));
       };
       xhr.onerror = () => reject(new Error("Upload failed: network error"));
@@ -1538,7 +1582,7 @@ async function sendFiles(files, chatId = currentId) {
   for (const f of files) {
     if (f.size > MAX_FILE) { toast(`${f.name} is larger than ${human(MAX_FILE)} (free plan limit)`, true); continue; }
     const id = crypto.randomUUID();
-    const path = `${chatId}/${id}/${storageKey(f.name)}`;
+    const path = `${chatId}/${id}/file${storageExt(f.name)}`;   // the real name is kept in the message row only
     const bar = el("div", { className: "bar" }, el("i"));
     const cancel = el("button", { className: "ghost small", textContent: "Cancel", type: "button" });
     const row = el("div", { className: "upload" }, el("span", { className: "file-name", textContent: f.name }), bar, cancel);
@@ -1611,7 +1655,7 @@ async function handleSharedContent() {
     title: "Send to which chat?",
     body: `Sharing ${what}`,
     buttons: [...liveChats().slice(0, 8).map((c) => ({ label: c.name, value: c.id })),
-      ...(isAnon() ? [] : [{ label: "+ New chat", value: "new", primary: true }]),
+      ...(isAnon() && guestChatsLeft() <= 0 ? [] : [{ label: "+ New chat", value: "new", primary: true }]),
       { label: "Cancel", value: "cancel" }],
   });
   let target = r.value;

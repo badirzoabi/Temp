@@ -123,7 +123,6 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .avatar img { width: 100%; height: 100%; object-fit: cover; }
 .side-actions { display: flex; gap: 8px; padding: 8px 16px 12px; }
 .side-actions button { flex: 1; }
-body.guest #newChatBtn { display: none; }
 #chatList { list-style: none; margin: 0; padding: 0 8px; overflow-y: auto; flex: 1; }
 #chatList li { padding: 11px 12px; border-radius: 12px; cursor: pointer; margin-bottom: 2px; }
 #chatList li:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
@@ -576,3 +575,9 @@ body.selecting .thumb, body.selecting video.thumb { pointer-events: none; }
 ::highlight(chat-hit-now) { background-color: #f59e0b; color: #000; }
 .msg.hit-now .bubble { box-shadow: 0 0 0 2px #f59e0b; }
 @media (max-width: 420px) { #addDeviceBtn { display: none !important; } }
+
+/* ---------- continue without account */
+#guestBtn { margin-top: 10px; }
+button.secondary { background: var(--bg); }
+.guest-hint { margin-top: 8px; }
+.guest-note { margin: 12px 0 0; }
