@@ -1551,11 +1551,24 @@ function storageExt(name) {
 
 function upload(path, file, onProgress) {
   const xhr = new XMLHttpRequest();
+  let canceled = false;
   const promise = (async () => {
-    const { data: { session } } = await sb.auth.getSession();
+    // make sure the browser can actually read the file (OneDrive placeholders, locked files…)
+    try { await file.slice(0, 1).arrayBuffer(); }
+    catch { throw new Error(`Can't read ${file.name}. If it's in OneDrive, make sure it's downloaded to this device, then try again.`); }
+    // ask for permission first: a refused upload then gives a clear reason
+    // instead of the connection being cut halfway through the file
+    const { data: signed, error } = await sb.storage.from(BUCKET).createSignedUploadUrl(path);
+    if (error) {
+      let msg = error.message || "Upload not allowed";
+      if (/row-level security|unauthorized/i.test(msg)) {
+        msg = `The server refused this file: the chat may have expired, or (for a chat made without an account) be full at ${GUEST_MAX_MB} MB.`;
+      }
+      throw new Error(msg);
+    }
+    if (canceled) throw Object.assign(new Error("canceled"), { canceled: true });
     return new Promise((resolve, reject) => {
-      xhr.open("POST", `${SUPABASE_URL}/storage/v1/object/${BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`);
-      xhr.setRequestHeader("Authorization", `Bearer ${session.access_token}`);
+      xhr.open("PUT", signed.signedUrl);
       xhr.setRequestHeader("apikey", SUPABASE_ANON_KEY);
       xhr.setRequestHeader("x-upsert", "false");
       xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
@@ -1569,12 +1582,12 @@ function upload(path, file, onProgress) {
         }
         reject(new Error(msg));
       };
-      xhr.onerror = () => reject(new Error("Upload failed: network error"));
+      xhr.onerror = () => reject(new Error(`Upload of ${file.name} was cut off. Check your internet connection and try again.`));
       xhr.onabort = () => reject(Object.assign(new Error("canceled"), { canceled: true }));
       xhr.send(file);
     });
   })();
-  return { promise, cancel: () => xhr.abort() };
+  return { promise, cancel: () => { canceled = true; xhr.abort(); } };
 }
 
 async function sendFiles(files, chatId = currentId) {
